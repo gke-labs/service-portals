@@ -19,9 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +27,7 @@ import (
 
 	"github.com/gke-labs/service-portals/pkg/diskcache"
 	"github.com/gke-labs/service-portals/pkg/pullthrough"
+	"k8s.io/klog/v2"
 )
 
 const (
@@ -145,7 +144,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f, directResp, err := h.doFlight(r.Context(), target, r.Header.Clone())
 	if directResp != nil {
-		defer func() { logErr("closing upstream body", directResp.Body.Close()) }()
+		defer func() {
+			if err := directResp.Body.Close(); err != nil {
+				klog.FromContext(r.Context()).Error(err, "closing upstream body")
+			}
+		}()
 		streamResponse(w, r, directResp)
 		return
 	}
@@ -161,13 +164,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.proxyDirect(w, r, target)
 }
 
+// serveCached serves key from diskcache if present and fresh (or when ignoreTTL is true), reporting whether it handled the request.
 func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key string, ignoreTTL bool) bool {
 	var meta entryMeta
 	entry, err := h.cfg.Cache.OpenFramed(key, &meta)
 	if err != nil {
 		return false
 	}
-	defer func() { logErr("closing cache entry", entry.Close()) }()
+	defer func() {
+		if err := entry.Close(); err != nil {
+			klog.FromContext(r.Context()).Error(err, "closing cache entry")
+		}
+	}()
 	if !ignoreTTL && !meta.Immutable && !h.now().Before(meta.ExpiresAt) {
 		return false
 	}
@@ -183,6 +191,7 @@ func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key string
 	return true
 }
 
+// doFlight deduplicates concurrent upstream fetches for key and waits for the shared cache fill or a direct response handoff.
 func (h *Handler) doFlight(ctx context.Context, key string, reqHeaders http.Header) (*flight, *http.Response, error) {
 	h.mu.Lock()
 	f, ok := h.inflight[key]
@@ -216,23 +225,31 @@ func (h *Handler) doFlight(ctx context.Context, key string, reqHeaders http.Head
 	}
 }
 
+// fetchAndCache fetches key from upstream (revalidating stale entries when possible) and caches the response or hands it off directly.
 func (h *Handler) fetchAndCache(ctx context.Context, key string, reqHeaders http.Header, f *flight) {
+	log := klog.FromContext(ctx)
 	var staleMeta entryMeta
 	staleEntry, err := h.cfg.Cache.OpenFramed(key, &staleMeta)
 	if err == nil {
 		if staleMeta.Immutable || h.now().Before(staleMeta.ExpiresAt) {
-			logErr("closing cache entry", staleEntry.Close())
+			if err := staleEntry.Close(); err != nil {
+				log.Error(err, "closing cache entry")
+			}
 			f.cached = true
 			return
 		}
 		if staleMeta.ETag == "" && staleMeta.LastModified == "" {
-			logErr("closing cache entry", staleEntry.Close())
+			if err := staleEntry.Close(); err != nil {
+				log.Error(err, "closing cache entry")
+			}
 			staleEntry = nil
 		}
 	}
 	defer func() {
 		if staleEntry != nil {
-			logErr("closing stale cache entry", staleEntry.Close())
+			if err := staleEntry.Close(); err != nil {
+				log.Error(err, "closing stale cache entry")
+			}
 		}
 	}()
 
@@ -251,7 +268,9 @@ func (h *Handler) fetchAndCache(ctx context.Context, key string, reqHeaders http
 		return
 	}
 	if resp.StatusCode == http.StatusNotModified && staleEntry != nil {
-		logErr("closing upstream body", resp.Body.Close())
+		if err := resp.Body.Close(); err != nil {
+			log.Error(err, "closing upstream body")
+		}
 		if expiresAt, immutable, ok := h.computeExpiry(resp.Header); ok {
 			refreshed := mergeMeta(staleMeta, resp.Header, expiresAt, immutable)
 			if err := h.cfg.Cache.WriteFramed(key, refreshed, staleEntry.Body, staleEntry.BodySize, h.now()); err != nil {
@@ -265,23 +284,27 @@ func (h *Handler) fetchAndCache(ctx context.Context, key string, reqHeaders http
 		return
 	}
 	if staleEntry != nil {
-		logErr("closing stale cache entry", staleEntry.Close())
+		if err := staleEntry.Close(); err != nil {
+			log.Error(err, "closing stale cache entry")
+		}
 		staleEntry = nil
 	}
 
 	expiresAt, immutable, cacheable := h.computeExpiry(resp.Header)
 	if resp.StatusCode != http.StatusOK || !cacheable || (h.cfg.MaxObjectBytes > 0 && resp.ContentLength > h.cfg.MaxObjectBytes) {
-		handoffDirect(f, resp)
+		handoffDirect(ctx, f, resp)
 		return
 	}
 	limiter := &bodyLimiter{r: resp.Body, limit: h.cfg.MaxObjectBytes}
 	writeErr := h.cfg.Cache.WriteFramed(key, mergeMeta(entryMeta{}, resp.Header, expiresAt, immutable), limiter, resp.ContentLength, h.now())
 	tooLarge := errors.Is(writeErr, diskcache.ErrTooLarge) || errors.Is(writeErr, errObjectTooLarge)
 	if tooLarge && limiter.read == 0 {
-		handoffDirect(f, resp)
+		handoffDirect(ctx, f, resp)
 		return
 	}
-	logErr("closing upstream body", resp.Body.Close())
+	if err := resp.Body.Close(); err != nil {
+		log.Error(err, "closing upstream body")
+	}
 	if writeErr == nil {
 		f.cached = true
 	} else if !tooLarge {
@@ -289,14 +312,18 @@ func (h *Handler) fetchAndCache(ctx context.Context, key string, reqHeaders http
 	}
 }
 
-func handoffDirect(f *flight, resp *http.Response) {
+// handoffDirect passes resp to the flight leader for direct streaming, closing it if the leader has already returned.
+func handoffDirect(ctx context.Context, f *flight, resp *http.Response) {
 	select {
 	case f.directResp <- resp:
 	case <-f.leaderDone:
-		logErr("closing upstream body", resp.Body.Close())
+		if err := resp.Body.Close(); err != nil {
+			klog.FromContext(ctx).Error(err, "closing upstream body")
+		}
 	}
 }
 
+// proxyDirect forwards r directly to target without using the cache.
 func (h *Handler) proxyDirect(w http.ResponseWriter, r *http.Request, target string) {
 	req, err := newUpstreamRequest(r.Context(), r.Method, target, r.Header, true)
 	if err != nil {
@@ -310,10 +337,15 @@ func (h *Handler) proxyDirect(w http.ResponseWriter, r *http.Request, target str
 		}
 		return
 	}
-	defer func() { logErr("closing upstream body", resp.Body.Close()) }()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			klog.FromContext(r.Context()).Error(err, "closing upstream body")
+		}
+	}()
 	streamResponse(w, r, resp)
 }
 
+// streamResponse copies allowed response headers, status, and body from resp to w.
 func streamResponse(w http.ResponseWriter, r *http.Request, resp *http.Response) {
 	for _, k := range passRespHeaders {
 		for _, v := range resp.Header.Values(k) {
@@ -322,11 +354,13 @@ func streamResponse(w http.ResponseWriter, r *http.Request, resp *http.Response)
 	}
 	w.WriteHeader(resp.StatusCode)
 	if r.Method != http.MethodHead {
-		_, err := io.Copy(w, resp.Body)
-		logErr("streaming response", err)
+		if _, err := io.Copy(w, resp.Body); err != nil {
+			klog.FromContext(r.Context()).Error(err, "streaming response")
+		}
 	}
 }
 
+// newUpstreamRequest builds an upstream request forwarding cache-safe headers, plus auth/range/conditional headers when direct is true.
 func newUpstreamRequest(ctx context.Context, method, target string, src http.Header, direct bool) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, target, nil)
 	if err != nil {
@@ -346,6 +380,7 @@ func newUpstreamRequest(ctx context.Context, method, target string, src http.Hea
 	return req, nil
 }
 
+// computeExpiry parses Vary, Cache-Control, and Age headers to determine expiry time, immutability, and cacheability.
 func (h *Handler) computeExpiry(hdr http.Header) (time.Time, bool, bool) {
 	for _, v := range hdr.Values("Vary") {
 		if strings.Contains(v, "*") {
@@ -410,6 +445,7 @@ func mergeMeta(base entryMeta, hdr http.Header, expiresAt time.Time, immutable b
 	return base
 }
 
+// targetURL builds the canonical upstream URL and cache key, normalizing host case and stripping default ports.
 func targetURL(scheme, rawHost, escapedPath, rawQuery string) string {
 	h := strings.ToLower(rawHost)
 	if host, port, ok := strings.Cut(h, ":"); ok && ((scheme == "https" && port == "443") || (scheme == "http" && port == "80")) {
@@ -445,11 +481,5 @@ func (l *bodyLimiter) Read(p []byte) (int, error) {
 func setIfNonEmpty(hdr http.Header, k, v string) {
 	if v != "" {
 		hdr.Set(k, v)
-	}
-}
-
-func logErr(desc string, err error) {
-	if err != nil && !os.IsNotExist(err) {
-		log.Printf("httpcache: %s: %v", desc, err)
 	}
 }
