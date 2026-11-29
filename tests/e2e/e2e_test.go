@@ -24,6 +24,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -44,6 +45,8 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 )
 
 func TestServicePortal(t *testing.T) {
@@ -2956,6 +2959,9 @@ spec:%s
 		patchJSON := fmt.Sprintf(`[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--upstream-url=%s"}]`, upstreamURL)
 		h.RunCommand("kubectl", "-n", "service-portal-system", "patch", "deployment", "goproxy-service-portal", "--type=json", "-p", patchJSON)
 		h.WaitForDeploymentInNamespace("service-portal-system", "goproxy-service-portal", 2*time.Minute)
+		// kubectl rollout status returns as soon as the old pod's deletionTimestamp is set;
+		// wait until the pre-patch pod is gone and only the patched pod backs Service endpoints.
+		waitForPatchedDeploymentEndpoints(t, "service-portal-system", "goproxy-service-portal", "--upstream-url="+upstreamURL, 2*time.Minute)
 
 		clientManifest := fmt.Sprintf(`
 apiVersion: v1
@@ -3112,4 +3118,37 @@ func runNRIDualStackAssertions(t *testing.T, h *Harness, clientPodName, backendI
 			t.Logf("default IPv6 route: %s", strings.TrimSpace(string(outRoute)))
 		}
 	})
+}
+
+func waitForPatchedDeploymentEndpoints(t *testing.T, namespace, name, wantArg string, timeout time.Duration) {
+	t.Helper()
+	for deadline := time.Now().Add(timeout); ; time.Sleep(250 * time.Millisecond) {
+		var pods corev1.PodList
+		var epSlices discoveryv1.EndpointSliceList
+		podsOut, podsErr := exec.Command("kubectl", "-n", namespace, "get", "pods", "-l", "app="+name, "-o", "json").Output()
+		epOut, epErr := exec.Command("kubectl", "-n", namespace, "get", "endpointslices", "-l", "kubernetes.io/service-name="+name, "-o", "json").Output()
+		if podsErr == nil && epErr == nil && json.Unmarshal(podsOut, &pods) == nil && json.Unmarshal(epOut, &epSlices) == nil && len(pods.Items) == 1 {
+			pod := pods.Items[0]
+			podReady := pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning &&
+				len(pod.Spec.Containers) > 0 && slices.Contains(pod.Spec.Containers[0].Args, wantArg) &&
+				slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
+					return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
+				})
+			epMatch, epCount := true, 0
+			for _, s := range epSlices.Items {
+				for _, ep := range s.Endpoints {
+					epCount++
+					if ep.TargetRef == nil || ep.TargetRef.Name != pod.Name || ep.Conditions.Ready == nil || !*ep.Conditions.Ready || (ep.Conditions.Terminating != nil && *ep.Conditions.Terminating) {
+						epMatch = false
+					}
+				}
+			}
+			if podReady && epMatch && epCount > 0 {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s/%s patched pod (%s) to exclusively back Service endpoints (podsErr=%v, epErr=%v, pods=%d)", namespace, name, wantArg, podsErr, epErr, len(pods.Items))
+		}
+	}
 }
