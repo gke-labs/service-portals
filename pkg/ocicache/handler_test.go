@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -343,11 +344,13 @@ func TestBlobRedirectAndDiskCaching(t *testing.T) {
 			mu.Lock()
 			cdnAuth = r.Header.Get("Authorization")
 			mu.Unlock()
-			w.Header().Set("Content-Type", "application/octet-stream")
 			switch r.URL.Path {
 			case "/storage/" + digest302:
+				w.Header().Set("Content-Type", "application/octet-stream")
 				_, _ = io.WriteString(w, blob302)
 			case "/storage/" + digest307:
+				// Omit Content-Type to verify fallback default for blobs.
+				w.Header()["Content-Type"] = nil
 				_, _ = io.WriteString(w, blob307)
 			default:
 				http.NotFound(w, r)
@@ -396,8 +399,14 @@ func TestBlobRedirectAndDiskCaching(t *testing.T) {
 			if code != http.StatusOK || body != tc.want {
 				t.Fatalf("cached GET = (%d, %q), want (200, %q)", code, body, tc.want)
 			}
+			if got := hdr.Get("Content-Type"); got != "application/octet-stream" {
+				t.Fatalf("cached Content-Type = %q, want application/octet-stream", got)
+			}
 			if got := hdr.Get("Docker-Content-Digest"); got != tc.digest {
 				t.Fatalf("cached Docker-Content-Digest = %q, want %q", got, tc.digest)
+			}
+			if got := hdr.Get("Docker-Distribution-Api-Version"); got != "" {
+				t.Fatalf("cached Docker-Distribution-Api-Version = %q, want empty when omitted upstream", got)
 			}
 			if regHits.Load()-regBefore != 1 || cdnHits.Load()-cdnBefore != 1 {
 				t.Fatalf("hits = (reg:%d, cdn:%d), want (1, 1)", regHits.Load()-regBefore, cdnHits.Load()-cdnBefore)
@@ -415,8 +424,17 @@ func TestDigestManifestImmutableCaching(t *testing.T) {
 	env := newTestEnv(t, []string{"registry.example.com"}, map[string]http.Handler{
 		"registry.example.com": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
+			w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
 			w.Header().Set("Content-Type", mediaType)
 			w.Header().Set("Docker-Content-Digest", digest)
+			w.Header().Set("X-Registry-Custom", "custom-value")
+			w.Header().Add("Vary", "Accept")
+			w.Header().Add("Vary", "Authorization")
+			w.Header().Set("Connection", "X-Hop-Secret")
+			w.Header().Set("X-Hop-Secret", "drop-me")
+			w.Header().Set("Keep-Alive", "timeout=5")
+			w.Header().Set("Accept-Ranges", "none")
+			w.Header().Set("Content-Range", "bytes 0-1/2")
 			_, _ = io.WriteString(w, manifest)
 		}),
 	}, nil)
@@ -438,8 +456,29 @@ func TestDigestManifestImmutableCaching(t *testing.T) {
 	if hdr.Get("Content-Type") != mediaType || hdr.Get("Docker-Content-Digest") != digest {
 		t.Fatalf("cached headers = (ct=%q, digest=%q)", hdr.Get("Content-Type"), hdr.Get("Docker-Content-Digest"))
 	}
+	if hdr.Get("Docker-Distribution-Api-Version") != "registry/2.0" || hdr.Get("X-Registry-Custom") != "custom-value" {
+		t.Fatalf("cached upstream headers = (api=%q, custom=%q)", hdr.Get("Docker-Distribution-Api-Version"), hdr.Get("X-Registry-Custom"))
+	}
+	if !slices.Equal(hdr.Values("Vary"), []string{"Accept", "Authorization"}) {
+		t.Fatalf("cached Vary = %v, want [Accept Authorization]", hdr.Values("Vary"))
+	}
+	if hdr.Get("X-Hop-Secret") != "" || hdr.Get("Keep-Alive") != "" || hdr.Get("Content-Range") != "" {
+		t.Fatalf("hop-by-hop/range headers leaked: hop=%q keep-alive=%q range=%q", hdr.Get("X-Hop-Secret"), hdr.Get("Keep-Alive"), hdr.Get("Content-Range"))
+	}
 	if hits.Load() != 1 {
 		t.Fatalf("upstream hits = %d, want 1", hits.Load())
+	}
+
+	var meta entryMeta
+	entry, err := env.handler.cache.OpenFramed(cacheKey(routeDigestManifest, "registry.example.com", path, nil), &meta)
+	if err != nil {
+		t.Fatalf("OpenFramed: %v", err)
+	}
+	_ = entry.Close()
+	for _, forbidden := range []string{"Connection", "Keep-Alive", "X-Hop-Secret", "Content-Length", "Content-Range", "Accept-Ranges"} {
+		if meta.Headers.Get(forbidden) != "" {
+			t.Fatalf("framed metadata unexpectedly stored %q = %q", forbidden, meta.Headers.Get(forbidden))
+		}
 	}
 }
 
@@ -479,14 +518,21 @@ func TestTagManifestTTLRevalidationAndAcceptIsolation(t *testing.T) {
 
 			if inm != "" && (inm == etag || inm == digest) {
 				reval304Counts.Add(1)
-				// Omit Content-Type on 304 to verify cached metadata is preserved.
+				// Omit Content-Type and Docker-Distribution-Api-Version on 304 to verify cached metadata is preserved.
 				w.Header().Set("ETag", etag)
 				w.Header().Set("Docker-Content-Digest", digest)
+				w.Header().Set("X-Mutable", "v2")
+				w.Header().Set("X-Revalidated", "yes")
+				w.Header().Set("Connection", "X-304-Hop")
+				w.Header().Set("X-304-Hop", "drop")
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}
+			w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
 			w.Header().Set("Content-Type", ct)
 			w.Header().Set("Docker-Content-Digest", digest)
+			w.Header().Set("X-Origin-Only", "keep-me")
+			w.Header().Set("X-Mutable", "v1")
 			if withETag {
 				w.Header().Set("ETag", etag)
 			}
@@ -540,6 +586,15 @@ func TestTagManifestTTLRevalidationAndAcceptIsolation(t *testing.T) {
 	if hdr.Get("Content-Type") != indexType || hdr.Get("Docker-Content-Digest") != indexDigestV1 {
 		t.Fatalf("revalidated headers = (ct=%q, d=%q)", hdr.Get("Content-Type"), hdr.Get("Docker-Content-Digest"))
 	}
+	if hdr.Get("Docker-Distribution-Api-Version") != "registry/2.0" || hdr.Get("X-Origin-Only") != "keep-me" {
+		t.Fatalf("304 lost existing headers: api=%q origin=%q", hdr.Get("Docker-Distribution-Api-Version"), hdr.Get("X-Origin-Only"))
+	}
+	if !slices.Equal(hdr.Values("X-Mutable"), []string{"v2"}) || hdr.Get("X-Revalidated") != "yes" {
+		t.Fatalf("304 did not merge updated headers: mutable=%v reval=%q", hdr.Values("X-Mutable"), hdr.Get("X-Revalidated"))
+	}
+	if !slices.Equal(hdr.Values("ETag"), []string{`"` + indexDigestV1 + `"`}) || hdr.Get("X-304-Hop") != "" {
+		t.Fatalf("304 ETag/hop headers unexpected: etag=%v hop=%q", hdr.Values("ETag"), hdr.Get("X-304-Hop"))
+	}
 	if reval304Counts.Load() != 1 || upstreamHits.Load() != 3 {
 		t.Fatalf("revalidation counts = (304:%d, hits:%d), want (1, 3)", reval304Counts.Load(), upstreamHits.Load())
 	}
@@ -550,13 +605,17 @@ func TestTagManifestTTLRevalidationAndAcceptIsolation(t *testing.T) {
 		t.Fatalf("If-None-Match = %q, want %q", gotINM, `"`+indexDigestV1+`"`)
 	}
 
-	// Subsequent GET within refreshed TTL must hit cache with zero upstream calls.
+	// Subsequent GET within refreshed TTL must hit cache with zero upstream calls and merged headers.
 	*env.now = env.now.Add(5 * time.Second)
-	code, _, body = env.do(t, http.MethodGet, "registry.example.com", path, map[string]string{
+	code, hdr, body = env.do(t, http.MethodGet, "registry.example.com", path, map[string]string{
 		"Accept": indexType,
 	})
 	if code != http.StatusOK || body != indexV1 || upstreamHits.Load() != 3 {
 		t.Fatalf("post-304 cached GET = (%d, %q, hits=%d), want cached", code, body, upstreamHits.Load())
+	}
+	if hdr.Get("Docker-Distribution-Api-Version") != "registry/2.0" || hdr.Get("X-Origin-Only") != "keep-me" || hdr.Get("X-Mutable") != "v2" || hdr.Get("X-Revalidated") != "yes" {
+		t.Fatalf("post-304 cached headers = (api=%q, origin=%q, mutable=%q, reval=%q)",
+			hdr.Get("Docker-Distribution-Api-Version"), hdr.Get("X-Origin-Only"), hdr.Get("X-Mutable"), hdr.Get("X-Revalidated"))
 	}
 
 	// 5. Past TTL after tag updates upstream: fetches new manifest (200) and updates cache.
