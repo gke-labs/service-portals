@@ -190,3 +190,57 @@ func TestHealthzAndHandlerWiring(t *testing.T) {
 		}
 	})
 }
+
+func TestRun(t *testing.T) {
+	t.Run("help flag returns nil", func(t *testing.T) {
+		if err := run(t.Context(), []string{"--help"}); err != nil {
+			t.Fatalf("run(--help) = %v, want nil", err)
+		}
+	})
+
+	t.Run("unknown flag returns error", func(t *testing.T) {
+		if err := run(t.Context(), []string{"--unknown-flag"}); err == nil {
+			t.Fatal("run(--unknown-flag) = nil, want error")
+		}
+	})
+
+	t.Run("invalid handler config returns error", func(t *testing.T) {
+		err := run(t.Context(), []string{
+			"--cache-dir=" + t.TempDir(),
+			"--upstream-scheme=ftp",
+		})
+		if err == nil {
+			t.Fatal("run(invalid upstream-scheme) = nil, want error")
+		}
+	})
+
+	t.Run("invalid listen address returns error", func(t *testing.T) {
+		err := run(t.Context(), []string{
+			"--listen-addr=127.0.0.1:-1",
+			"--cache-dir=" + t.TempDir(),
+		})
+		if err == nil {
+			t.Fatal("run(invalid listen-addr) = nil, want error")
+		}
+	})
+
+	t.Run("graceful shutdown on context cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- run(ctx, []string{
+				"--listen-addr=127.0.0.1:0",
+				"--cache-dir=" + t.TempDir(),
+			})
+		}()
+		cancel()
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("run() = %v, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("run() did not return after context cancellation")
+		}
+	})
+}
