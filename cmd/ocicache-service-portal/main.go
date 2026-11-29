@@ -105,18 +105,18 @@ func newHandler(opts options) (http.Handler, error) {
 	}), nil
 }
 
-func main() {
-	opts, err := parseFlags(os.Args[1:], os.Stderr)
+func run(ctx context.Context, args []string) error {
+	opts, err := parseFlags(args, os.Stderr)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			os.Exit(0)
+			return nil
 		}
-		os.Exit(2)
+		return err
 	}
 
 	handler, err := newHandler(opts)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	srv := &http.Server{
@@ -126,19 +126,37 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	errCh := make(chan error, 1)
 	go func() {
-		<-ctx.Done()
+		log.Printf("ocicache-service-portal listening on %s (cache: %s)", opts.listenAddr, opts.cacheCfg.Dir)
+		errCh <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
-			log.Printf("ocicache-service-portal shutdown error: %v", err)
+			return fmt.Errorf("shutting down server: %w", err)
 		}
-	}()
+		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	}
+}
 
-	log.Printf("ocicache-service-portal listening on %s (cache: %s)", opts.listenAddr, opts.cacheCfg.Dir)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx, os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
 	}
 }
