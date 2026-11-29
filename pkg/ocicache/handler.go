@@ -72,9 +72,7 @@ const (
 )
 
 type entryMeta struct {
-	ContentType         string `json:"content_type,omitempty"`
-	DockerContentDigest string `json:"docker_content_digest,omitempty"`
-	ETag                string `json:"etag,omitempty"`
+	Headers http.Header `json:"headers,omitempty"`
 }
 
 type flight struct {
@@ -195,17 +193,7 @@ func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key string
 	if !ignoreTTL && !h.isFresh(entry.ModTime, kind) {
 		return false
 	}
-	hdr := w.Header()
-	hdr.Set("Docker-Distribution-Api-Version", "registry/2.0")
-	if meta.ContentType != "" {
-		hdr.Set("Content-Type", meta.ContentType)
-	}
-	if meta.DockerContentDigest != "" {
-		hdr.Set("Docker-Content-Digest", meta.DockerContentDigest)
-	}
-	if meta.ETag != "" {
-		hdr.Set("ETag", meta.ETag)
-	}
+	copyHeaders(w.Header(), meta.Headers)
 	http.ServeContent(w, r, "", entry.ModTime, entry.Body)
 	return true
 }
@@ -267,10 +255,10 @@ func (h *Handler) fetchAndCache(ctx context.Context, key, host, path string, kin
 	}
 	req.Header = reqHeaders
 	if kind == routeTagManifest && staleEntry != nil {
-		if staleMeta.ETag != "" {
-			req.Header.Set("If-None-Match", staleMeta.ETag)
-		} else if staleMeta.DockerContentDigest != "" {
-			req.Header.Set("If-None-Match", `"`+staleMeta.DockerContentDigest+`"`)
+		if etag := staleMeta.Headers.Get("ETag"); etag != "" {
+			req.Header.Set("If-None-Match", etag)
+		} else if d := staleMeta.Headers.Get("Docker-Content-Digest"); d != "" {
+			req.Header.Set("If-None-Match", `"`+d+`"`)
 		}
 	}
 
@@ -370,20 +358,25 @@ func cacheKey(kind routeKind, host, path string, accept []string) string {
 }
 
 func mergeMeta(base entryMeta, hdr http.Header, kind routeKind, digest string) entryMeta {
-	if ct := hdr.Get("Content-Type"); ct != "" {
-		base.ContentType = ct
-	} else if base.ContentType == "" && kind == routeBlob {
-		base.ContentType = "application/octet-stream"
+	merged := base.Headers.Clone()
+	if merged == nil {
+		merged = make(http.Header)
 	}
-	if d := hdr.Get("Docker-Content-Digest"); d != "" {
-		base.DockerContentDigest = d
-	} else if base.DockerContentDigest == "" && digest != "" {
-		base.DockerContentDigest = digest
+	incoming := make(http.Header)
+	copyHeaders(incoming, hdr)
+	incoming.Del("Content-Length")
+	incoming.Del("Content-Range")
+	incoming.Del("Accept-Ranges")
+	for k, vals := range incoming {
+		merged[k] = vals
 	}
-	if etag := hdr.Get("ETag"); etag != "" {
-		base.ETag = etag
+	if merged.Get("Content-Type") == "" && kind == routeBlob {
+		merged.Set("Content-Type", "application/octet-stream")
 	}
-	return base
+	if merged.Get("Docker-Content-Digest") == "" && digest != "" {
+		merged.Set("Docker-Content-Digest", digest)
+	}
+	return entryMeta{Headers: merged}
 }
 
 func copyHeaders(dst, src http.Header) {
