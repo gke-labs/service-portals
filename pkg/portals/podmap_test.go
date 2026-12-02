@@ -302,7 +302,15 @@ func TestPodMap_BindingStoreIntegration(t *testing.T) {
 		t.Error("pod-2 policy missing from BindingStore")
 	}
 
-	// 2. pm.SynchronizePods drops absent pods from both PodMap and BindingStore
+	// Pre-bind pod-prebound without adding it to PodMap (sandbox not started yet).
+	if _, err := store.Bind(ctx, &portalsv1.PodPolicy{PodUid: "pod-prebound", Policy: validPolicy}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InjectSecrets(ctx, &portalsv1.PodSecrets{PodUid: "pod-prebound", Secrets: map[string][]byte{"tok": []byte("val")}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. pm.SynchronizePods drops previously active absent pods while preserving pre-bound entries
 	pm.SynchronizePods([]PodInfo{{UID: "pod-3", IPs: []string{"10.0.0.3"}}})
 	if _, ok := pm.GetPodByIP("10.0.0.2"); ok {
 		t.Error("pod-2 IP still present in PodMap after SynchronizePods")
@@ -312,5 +320,14 @@ func TestPodMap_BindingStoreIntegration(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(storeDir, "pod-2.pb")); !os.IsNotExist(err) {
 		t.Error("pod-2.pb still present on disk after SynchronizePods")
+	}
+	if pol := store.Policy("pod-prebound"); pol == nil {
+		t.Error("pre-bound pod policy was dropped by SynchronizePods")
+	}
+	if sec, ok := store.ResolveSecret("pod-prebound", "tok"); !ok || string(sec.Bytes()) != "val" {
+		t.Error("pre-bound pod secret was dropped by SynchronizePods")
+	}
+	if _, err := os.Stat(filepath.Join(storeDir, "pod-prebound.pb")); err != nil {
+		t.Errorf("pod-prebound.pb missing on disk after SynchronizePods: %v", err)
 	}
 }

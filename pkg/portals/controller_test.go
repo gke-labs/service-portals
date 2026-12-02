@@ -404,26 +404,45 @@ func TestControllerClient_LifecycleAndAcceptance(t *testing.T) {
 		t.Fatal("timed out waiting for push-5 answer")
 	}
 
-	// 6. Push for pod not on node is refused
-	fakeController.pushCh <- &portalsv1.ControllerPush{
-		PushId: "push-6",
-		Action: &portalsv1.ControllerPush_Policy{
-			Policy: &portalsv1.PodPolicy{PodUid: "pod-not-on-node", Policy: noSecPolicy},
-		},
-	}
-	select {
-	case ans := <-fakeController.answerCh:
-		if ans.Status != portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_REFUSED {
-			t.Fatalf("expected REFUSED for pod not on node, got %v", ans.Status)
+	// 6. Pushes for pods not yet in PodMap are accepted, stored, and applied once registered
+	sendPush := func(p *portalsv1.ControllerPush, want portalsv1.AcceptanceStatus) {
+		t.Helper()
+		fakeController.pushCh <- p
+		select {
+		case ans := <-fakeController.answerCh:
+			if ans.Status != want {
+				t.Fatalf("%s: got %v, want %v (%+v)", p.PushId, ans.Status, want, ans)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s answer", p.PushId)
 		}
-		if !strings.Contains(ans.RefusalReason, "not found on node") {
-			t.Fatalf("expected refusal reason to mention 'not found on node', got %q", ans.RefusalReason)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for push-6 answer")
 	}
-	if pol := store.Policy("pod-not-on-node"); pol != nil {
-		t.Fatal("expected nothing stored for pod not on node")
+	sendPush(&portalsv1.ControllerPush{PushId: "push-6a", Action: &portalsv1.ControllerPush_Policy{
+		Policy: &portalsv1.PodPolicy{PodUid: "pod-prebound", Policy: policyWithSecrets},
+	}}, portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING)
+	sendPush(&portalsv1.ControllerPush{PushId: "push-6b", Action: &portalsv1.ControllerPush_Secrets{
+		Secrets: &portalsv1.PodSecrets{PodUid: "pod-prebound", Secrets: map[string][]byte{"token-1": []byte("pre-1"), "token-2": []byte("pre-2")}},
+	}}, portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED)
+
+	pm.AddOrUpdatePod(&PodInfo{UID: "pod-prebound", IPs: []string{"10.0.0.4"}})
+	<-fakeController.declCh
+	if pod, pol, err := NewEgressHandler(pm, store, nil, nil).resolveCaller(parseRemoteAddr("10.0.0.4:12345")); err != nil || pod.UID != "pod-prebound" || pol == nil {
+		t.Fatalf("expected pre-bound policy active on registration, got pod=%+v pol=%v err=%v", pod, pol, err)
+	}
+	if sec, ok := store.ResolveSecret("pod-prebound", "token-1"); !ok || string(sec.Bytes()) != "pre-1" {
+		t.Fatal("expected pre-bound secret to resolve on registration")
+	}
+	pm.RemovePod("pod-prebound")
+	<-fakeController.declCh
+
+	sendPush(&portalsv1.ControllerPush{PushId: "push-6c", Action: &portalsv1.ControllerPush_Policy{
+		Policy: &portalsv1.PodPolicy{PodUid: "pod-never-started", Policy: noSecPolicy},
+	}}, portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED)
+	sendPush(&portalsv1.ControllerPush{PushId: "push-6d", Action: &portalsv1.ControllerPush_Unbind{
+		Unbind: &portalsv1.UnbindRequest{PodUid: "pod-never-started"},
+	}}, portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED)
+	if store.Policy("pod-never-started") != nil {
+		t.Fatal("expected policy removed after unbind of pod not in PodMap")
 	}
 
 	// 7. Unbind removes the binding

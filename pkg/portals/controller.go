@@ -16,7 +16,6 @@ package portals
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -149,7 +148,7 @@ func handleStream(ctx context.Context, stream portalsv1.NodeStreamService_Stream
 			if push == nil {
 				continue
 			}
-			ans := handlePush(ctx, cfg.pm, cfg.store, push)
+			ans := handlePush(ctx, cfg.store, push)
 			select {
 			case ansCh <- ans:
 			case <-ctx.Done():
@@ -196,13 +195,10 @@ func extractPodUID(push *portalsv1.ControllerPush) string {
 	return ""
 }
 
-func handlePush(ctx context.Context, pm *PodMap, store *portalsv1.BindingStore, push *portalsv1.ControllerPush) *portalsv1.PushAnswer {
+func handlePush(ctx context.Context, store *portalsv1.BindingStore, push *portalsv1.ControllerPush) *portalsv1.PushAnswer {
 	podUID := extractPodUID(push)
 	if podUID == "" {
 		return pushRefused(ctx, push.GetPushId(), "", "missing pod UID")
-	}
-	if !pm.HasPod(podUID) {
-		return pushRefused(ctx, push.GetPushId(), podUID, fmt.Sprintf("pod %q not found on node", podUID))
 	}
 
 	var err error
