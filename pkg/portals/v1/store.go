@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -59,11 +60,12 @@ func (s Secret) LogValue() slog.Value { return slog.StringValue("[REDACTED]") }
 func (s Secret) Bytes() []byte { return bytes.Clone(s.value) }
 
 type podEntry struct {
-	identity string
-	policy   *EgressPolicy
-	secrets  map[string]Secret
-	bound    bool
-	revision string
+	identity  string
+	policy    *EgressPolicy
+	secrets   map[string]Secret
+	bound     bool
+	revision  string
+	updatedAt time.Time
 }
 
 // BindingStore is a store keyed by pod UID that holds egress policy
@@ -184,7 +186,7 @@ func (s *BindingStore) loadFromDisk() error {
 			s.dropEntry(podUID, path, "missing policy")
 			continue
 		}
-		entry := &podEntry{identity: stored.GetIdentity(), policy: pol, bound: stored.GetBound(), revision: stored.GetRevision(), secrets: make(map[string]Secret, len(stored.GetSecrets()))}
+		entry := &podEntry{identity: stored.GetIdentity(), policy: pol, bound: stored.GetBound(), revision: stored.GetRevision(), updatedAt: time.Now(), secrets: make(map[string]Secret, len(stored.GetSecrets()))}
 		for k, v := range stored.GetSecrets() {
 			entry.secrets[k] = Secret{value: bytes.Clone(v)}
 		}
@@ -265,7 +267,7 @@ func (s *BindingStore) Bind(ctx context.Context, req *PodPolicy) (*BindResponse,
 	defer s.mu.Unlock()
 
 	entry := s.pods[req.GetPodUid()]
-	newEntry := &podEntry{identity: req.GetIdentity(), policy: proto.Clone(policy).(*EgressPolicy), bound: true, revision: req.GetRevision()}
+	newEntry := &podEntry{identity: req.GetIdentity(), policy: proto.Clone(policy).(*EgressPolicy), bound: true, revision: req.GetRevision(), updatedAt: time.Now()}
 	if entry != nil {
 		newEntry.secrets = entry.secrets
 	} else {
@@ -302,7 +304,7 @@ func (s *BindingStore) InjectSecrets(ctx context.Context, req *PodSecrets) (*Inj
 	defer s.mu.Unlock()
 
 	entry := s.pods[req.GetPodUid()]
-	newEntry := &podEntry{secrets: newSecrets}
+	newEntry := &podEntry{secrets: newSecrets, updatedAt: time.Now()}
 	if entry != nil {
 		newEntry.identity = entry.identity
 		newEntry.policy = entry.policy
@@ -350,12 +352,32 @@ func (s *BindingStore) RemovePod(podUID string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.removePodLocked(podUID)
+}
+
+func (s *BindingStore) removePodLocked(podUID string) {
 	delete(s.pods, podUID)
 	if s.dir != "" {
 		if err := os.Remove(s.filePath(podUID)); err != nil && !os.IsNotExist(err) {
 			log.Printf("failed to remove stored binding for pod %s: %v", podUID, err)
 		}
 	}
+}
+
+// DropExpiredAbsent removes stored bindings last updated before cutoff for pods
+// where active(uid) returns false, returning the removed pod UIDs.
+func (s *BindingStore) DropExpiredAbsent(cutoff time.Time, active func(string) bool) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var removed []string
+	for uid, entry := range s.pods {
+		if entry.updatedAt.Before(cutoff) && (active == nil || !active(uid)) {
+			s.removePodLocked(uid)
+			removed = append(removed, uid)
+		}
+	}
+	sort.Strings(removed)
+	return removed
 }
 
 // DropAbsent removes stored bindings for any pods not present in activeUIDs.

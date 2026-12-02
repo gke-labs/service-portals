@@ -15,14 +15,19 @@
 package portals
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	portalsv1 "github.com/gke-labs/service-portals/pkg/portals/v1"
+	"k8s.io/klog/v2"
 )
+
+const defaultPreboundTTL = 5 * time.Minute
 
 // PodInfo holds network metadata for an intercepted pod.
 type PodInfo struct {
@@ -158,6 +163,26 @@ func (pm *PodMap) SynchronizePods(pods []PodInfo) {
 	if store != nil {
 		for _, uid := range removed {
 			store.RemovePod(uid)
+		}
+	}
+}
+
+func (pm *PodMap) runPreboundGC(ctx context.Context, ttl, interval time.Duration, now func() time.Time) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pm.mu.RLock()
+			store := pm.store
+			pm.mu.RUnlock()
+			if store != nil {
+				for _, uid := range store.DropExpiredAbsent(now().Add(-ttl), pm.HasPod) {
+					klog.FromContext(ctx).Info("garbage-collected expired pre-bound pod binding", "podUID", uid)
+				}
+			}
 		}
 	}
 }

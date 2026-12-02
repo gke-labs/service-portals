@@ -620,6 +620,12 @@ func Run(ctx context.Context, config Config) error {
 		}
 	}
 
+	if pm != nil {
+		gcCtx, stopGC := context.WithCancel(ctx)
+		defer stopGC()
+		go pm.runPreboundGC(gcCtx, defaultPreboundTTL, 30*time.Second, time.Now)
+	}
+
 	errChan := make(chan error, 2)
 	go func() {
 		log.Printf("Starting HTTP proxy on %s forwarding to %s", srv.Addr, targetDesc)
