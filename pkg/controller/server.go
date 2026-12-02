@@ -34,6 +34,12 @@ const defaultPushTimeout = time.Minute
 // ErrTimeout indicates a push timed out before being accepted by the node.
 var ErrTimeout = fmt.Errorf("timed out waiting for node acceptance: %w", context.DeadlineExceeded)
 
+// ErrPodNotScheduled indicates the pod is not scheduled to any node.
+var ErrPodNotScheduled = errors.New("pod not scheduled to any node")
+
+// ErrNodeDisconnected indicates the pod's node stream is not connected.
+var ErrNodeDisconnected = errors.New("node stream not connected")
+
 // PodLookup returns the node running the specified pod UID.
 type PodLookup interface {
 	NodeForPod(ctx context.Context, podUID string) (string, error)
@@ -59,9 +65,15 @@ type pendingPush struct {
 	answerCh   chan *portalsv1.PushAnswer
 }
 
+type pendingGet struct {
+	stream   *nodeStream
+	answerCh chan *portalsv1.GetAnswer
+}
+
 type nodeStream struct {
 	node   string
 	sendCh chan *pendingPush
+	getCh  chan *portalsv1.ControllerGet
 	done   chan struct{}
 	pods   map[string]bool
 }
@@ -77,6 +89,7 @@ type Server struct {
 	nodes   map[string]*nodeStream
 	pending map[string][]*pendingPush
 	byID    map[string]*pendingPush
+	gets    map[string]*pendingGet
 	nextID  uint64
 }
 
@@ -93,6 +106,7 @@ func NewServer(cfg ServerConfig) *Server {
 		nodes:       make(map[string]*nodeStream),
 		pending:     make(map[string][]*pendingPush),
 		byID:        make(map[string]*pendingPush),
+		gets:        make(map[string]*pendingGet),
 	}
 }
 
@@ -112,10 +126,9 @@ func (s *Server) Stream(stream portalsv1.NodeStreamService_StreamServer) error {
 		defer cancel()
 	}
 
-	ns := &nodeStream{node: node, sendCh: make(chan *pendingPush, 64), done: make(chan struct{}), pods: make(map[string]bool)}
+	ns := &nodeStream{node: node, sendCh: make(chan *pendingPush, 64), getCh: make(chan *portalsv1.ControllerGet, 64), done: make(chan struct{}), pods: make(map[string]bool)}
 	s.mu.Lock()
 	if old, ok := s.nodes[node]; ok {
-		close(old.done)
 		s.resetStreamLocked(old)
 	}
 	s.nodes[node] = ns
@@ -155,6 +168,10 @@ func (s *Server) Stream(stream portalsv1.NodeStreamService_StreamServer) error {
 			return ctx.Err()
 		case err := <-errCh:
 			return err
+		case g := <-ns.getCh:
+			if err := stream.Send(&portalsv1.ControllerMessage{Payload: &portalsv1.ControllerMessage_Get{Get: g}}); err != nil {
+				return err
+			}
 		case p := <-ns.sendCh:
 			s.mu.Lock()
 			dropped, push := p.dropped || p.sentStream != ns, p.push
@@ -191,11 +208,18 @@ func (s *Server) drainPending(ns *nodeStream, skipUID string) {
 }
 
 func (s *Server) resetStreamLocked(ns *nodeStream) {
+	close(ns.done)
 	for _, pushes := range s.pending {
 		for _, p := range pushes {
 			if p.sentStream == ns {
 				p.sentStream = nil
 			}
+		}
+	}
+	for id, pg := range s.gets {
+		if pg.stream == ns {
+			delete(s.gets, id)
+			close(pg.answerCh)
 		}
 	}
 }
@@ -237,10 +261,69 @@ func (s *Server) handleMessage(ctx context.Context, ns *nodeStream, msg *portals
 			}
 			scoped.Log(ctx).Info("controller: push outcome", "node", ns.node, "podUID", ans.GetPodUid(), "pushID", ans.GetPushId(), "status", ans.GetStatus().String())
 		}
+	case *portalsv1.NodeMessage_GetAnswer_:
+		ans := p.GetAnswer_
+		if pg := s.gets[ans.GetRequestId()]; pg != nil && pg.stream == ns && s.nodes[ns.node] == ns {
+			delete(s.gets, ans.GetRequestId())
+			pg.answerCh <- ans
+		}
 	}
 	s.mu.Unlock()
 	for _, uid := range uids {
 		s.deliverPod(uid)
+	}
+}
+
+// Get queries the pod's node agent for its current binding state.
+func (s *Server) Get(ctx context.Context, podUID string) (*portalsv1.GetResponse, error) {
+	node, err := s.lookup.NodeForPod(ctx, podUID)
+	if err != nil {
+		return nil, err
+	}
+	if node == "" {
+		return nil, ErrPodNotScheduled
+	}
+
+	reqID := fmt.Sprintf("get-%d", atomic.AddUint64(&s.nextID, 1))
+	s.mu.Lock()
+	ns, ok := s.nodes[node]
+	if !ok {
+		s.mu.Unlock()
+		return nil, ErrNodeDisconnected
+	}
+	pg := &pendingGet{stream: ns, answerCh: make(chan *portalsv1.GetAnswer, 1)}
+	s.gets[reqID] = pg
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.gets, reqID)
+		s.mu.Unlock()
+	}()
+
+	timer := time.NewTimer(s.pushTimeout)
+	defer timer.Stop()
+	select {
+	case ns.getCh <- &portalsv1.ControllerGet{RequestId: reqID, PodUid: podUID}:
+	case <-ns.done:
+		return nil, ErrNodeDisconnected
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, ErrTimeout
+	}
+	select {
+	case ans, ok := <-pg.answerCh:
+		if !ok {
+			return nil, ErrNodeDisconnected
+		}
+		if ans.GetError() != "" {
+			return nil, errors.New(ans.GetError())
+		}
+		return ans.GetResponse(), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, ErrTimeout
 	}
 }
 

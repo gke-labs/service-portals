@@ -16,6 +16,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"net"
 	"slices"
 	"strings"
@@ -38,6 +39,17 @@ type fakeCore struct {
 	pushes []*portalsv1.ControllerPush
 	waits  []bool
 	pushFn func(ctx context.Context, push *portalsv1.ControllerPush, wait bool) (*portalsv1.PushAnswer, error)
+	getFn  func(ctx context.Context, podUID string) (*portalsv1.GetResponse, error)
+}
+
+func (f *fakeCore) Get(ctx context.Context, podUID string) (*portalsv1.GetResponse, error) {
+	f.mu.Lock()
+	fn := f.getFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, podUID)
+	}
+	return &portalsv1.GetResponse{PodUid: podUID}, nil
 }
 
 func (f *fakeCore) Push(ctx context.Context, push *portalsv1.ControllerPush, wait bool) (*portalsv1.PushAnswer, error) {
@@ -736,38 +748,50 @@ func TestController_Unbind_Routing(t *testing.T) {
 	}
 }
 
-func TestController_Get_Unimplemented(t *testing.T) {
+func TestController_Get(t *testing.T) {
 	env := newTestEnv(t)
 	defer env.stop()
 
-	// 1. Allowlisted client -> Unimplemented
-	_, err := env.client.Get(clientCtx(t, "allowed-token"), &portalsv1.GetRequest{
-		PodUid: "pod-123",
-	})
-	if err == nil {
-		t.Fatal("Get succeeded, want Unimplemented")
-	}
-	if status.Code(err) != codes.Unimplemented {
-		t.Fatalf("code = %v, want Unimplemented", status.Code(err))
-	}
-	if !strings.Contains(status.Convert(err).Message(), "state lives on the node") {
-		t.Errorf("message = %q, want message explaining state lives on the node", status.Convert(err).Message())
-	}
-
-	// 2. Unlisted client -> PermissionDenied
-	_, err = env.client.Get(clientCtx(t, "unauthorized-token"), &portalsv1.GetRequest{
-		PodUid: "pod-123",
-	})
-	if status.Code(err) != codes.PermissionDenied {
+	if _, err := env.client.Get(clientCtx(t, "unauthorized-token"), &portalsv1.GetRequest{PodUid: "pod-123"}); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("unlisted code = %v, want PermissionDenied", status.Code(err))
 	}
-
-	// 3. No token -> Unauthenticated
-	_, err = env.client.Get(t.Context(), &portalsv1.GetRequest{
-		PodUid: "pod-123",
-	})
-	if status.Code(err) != codes.Unauthenticated {
+	if _, err := env.client.Get(t.Context(), &portalsv1.GetRequest{PodUid: "pod-123"}); status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("no token code = %v, want Unauthenticated", status.Code(err))
+	}
+	if _, err := env.client.Get(clientCtx(t, "allowed-token"), &portalsv1.GetRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("empty pod_uid code = %v, want InvalidArgument", status.Code(err))
+	}
+
+	env.core.getFn = func(ctx context.Context, podUID string) (*portalsv1.GetResponse, error) {
+		return &portalsv1.GetResponse{
+			PodUid: podUID, Bound: true, Revision: "rev-7", SandboxPresent: true,
+			Status: portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING, MissingSecrets: []string{"tok"},
+		}, nil
+	}
+	resp, err := env.client.Get(clientCtx(t, "allowed-token"), &portalsv1.GetRequest{PodUid: "pod-123"})
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	if resp.GetRevision() != "rev-7" || resp.GetStatus() != portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING ||
+		!slices.Equal(resp.GetMissingSecrets(), []string{"tok"}) || !resp.GetSandboxPresent() {
+		t.Fatalf("unexpected GetResponse: %+v", resp)
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{"not scheduled", ErrPodNotScheduled, codes.NotFound},
+		{"node disconnected", ErrNodeDisconnected, codes.Unavailable},
+		{"timeout", ErrTimeout, codes.DeadlineExceeded},
+		{"deadline exceeded", context.DeadlineExceeded, codes.DeadlineExceeded},
+		{"node error", errors.New("node failure"), codes.Internal},
+	} {
+		env.core.getFn = func(ctx context.Context, podUID string) (*portalsv1.GetResponse, error) { return nil, tc.err }
+		if _, err := env.client.Get(clientCtx(t, "allowed-token"), &portalsv1.GetRequest{PodUid: "pod-123"}); status.Code(err) != tc.want {
+			t.Errorf("%s: code = %v, want %v", tc.name, status.Code(err), tc.want)
+		}
 	}
 }
 

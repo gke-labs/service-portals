@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -1157,5 +1158,83 @@ func TestPush_QueuedDeliveredOnStreamConnect(t *testing.T) {
 		if msg, err := stream.Recv(); err != nil || msg.GetPush().GetPushId() != want {
 			t.Fatalf("got %v err=%v, want %q", msg.GetPush().GetPushId(), err, want)
 		}
+	}
+}
+
+func TestServer_Get(t *testing.T) {
+	lookup := &fakeLookup{}
+	lookup.set("pod-1", "node-1")
+	lookup.set("pod-offline", "node-offline")
+	s, client := startTestServer(t, lookup, 80*time.Millisecond)
+
+	if _, err := s.Get(t.Context(), "pod-unscheduled"); !errors.Is(err, ErrPodNotScheduled) {
+		t.Fatalf("unscheduled err = %v, want ErrPodNotScheduled", err)
+	}
+	if _, err := s.Get(t.Context(), "pod-offline"); !errors.Is(err, ErrNodeDisconnected) {
+		t.Fatalf("disconnected err = %v, want ErrNodeDisconnected", err)
+	}
+
+	stream, cancel := openStream(t, client, "node-1", "")
+	defer cancel()
+	for range 50 {
+		s.mu.Lock()
+		ok := s.nodes["node-1"] != nil
+		s.mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Success round-trip returning revision, status, missing_secrets, sandbox_present.
+	reply := func(ans *portalsv1.GetAnswer) {
+		go func() {
+			if msg, err := stream.Recv(); err == nil {
+				ans.RequestId = msg.GetGet().GetRequestId()
+				_ = stream.Send(&portalsv1.NodeMessage{Payload: &portalsv1.NodeMessage_GetAnswer_{GetAnswer_: ans}})
+			}
+		}()
+	}
+	reply(&portalsv1.GetAnswer{Response: &portalsv1.GetResponse{
+		PodUid: "pod-1", Bound: true, Revision: "rev-3", SandboxPresent: true,
+		Status: portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING, MissingSecrets: []string{"api-key"},
+	}})
+	resp, err := s.Get(t.Context(), "pod-1")
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	if resp.GetRevision() != "rev-3" || resp.GetStatus() != portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING ||
+		!slices.Equal(resp.GetMissingSecrets(), []string{"api-key"}) || !resp.GetSandboxPresent() {
+		t.Fatalf("unexpected GetResponse: %+v", resp)
+	}
+
+	// Node-reported error.
+	reply(&portalsv1.GetAnswer{Error: "store unavailable"})
+	if _, err := s.Get(t.Context(), "pod-1"); err == nil || err.Error() != "store unavailable" {
+		t.Fatalf("node error = %v, want %q", err, "store unavailable")
+	}
+
+	// Timeout and context cancellation clean up pending gets.
+	if _, err := s.Get(t.Context(), "pod-1"); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("timeout err = %v, want ErrTimeout", err)
+	}
+	_, _ = stream.Recv()
+
+	cancelCtx, cancelCall := context.WithCancel(t.Context())
+	go func() { _, _ = stream.Recv(); cancelCall() }()
+	if _, err := s.Get(cancelCtx, "pod-1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled err = %v, want context.Canceled", err)
+	}
+
+	// Mid-query stream disconnect fails fast with ErrNodeDisconnected.
+	go func() { _, _ = stream.Recv(); cancel() }()
+	if _, err := s.Get(t.Context(), "pod-1"); !errors.Is(err, ErrNodeDisconnected) {
+		t.Fatalf("mid-query disconnect err = %v, want ErrNodeDisconnected", err)
+	}
+	s.mu.Lock()
+	remaining := len(s.gets)
+	s.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("pending gets = %d, want 0", remaining)
 	}
 }
