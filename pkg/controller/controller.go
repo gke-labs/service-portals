@@ -31,6 +31,7 @@ import (
 // as an error for which errors.Is(err, context.DeadlineExceeded) is true.
 type Core interface {
 	Push(ctx context.Context, push *portalsv1.ControllerPush, wait bool) (*portalsv1.PushAnswer, error)
+	Get(ctx context.Context, podUID string) (*portalsv1.GetResponse, error)
 }
 
 // Controller serves PodBindService to clients, authorizing callers and routing pushes to nodes.
@@ -140,18 +141,34 @@ func (c *Controller) Unbind(ctx context.Context, req *portalsv1.UnbindRequest) (
 	}, nil
 }
 
-// Get returns Unimplemented as state lives on the node, not on the controller.
+// Get queries the pod's node agent for its current binding state.
 func (c *Controller) Get(ctx context.Context, req *portalsv1.GetRequest) (*portalsv1.GetResponse, error) {
 	caller, err := c.auth.AuthorizeClient(ctx)
 	if err != nil {
 		return nil, err
 	}
-	podUID := ""
-	if req != nil {
-		podUID = req.GetPodUid()
+	method := methodOr(ctx, "Get")
+	if req == nil || req.GetPodUid() == "" {
+		c.logOutcome(caller, method, "", "invalid argument: missing pod_uid")
+		return nil, status.Error(codes.InvalidArgument, "pod_uid cannot be empty")
 	}
-	c.logOutcome(caller, methodOr(ctx, "Get"), podUID, "unimplemented")
-	return nil, status.Error(codes.Unimplemented, "get is not implemented: state lives on the node")
+
+	resp, err := c.core.Get(ctx, req.GetPodUid())
+	if err != nil {
+		code, outcome, msg := codes.Internal, "error: "+err.Error(), "get failed: "+err.Error()
+		switch {
+		case errors.Is(err, ErrPodNotScheduled):
+			code, outcome, msg = codes.NotFound, "not scheduled", err.Error()
+		case errors.Is(err, ErrNodeDisconnected):
+			code, outcome, msg = codes.Unavailable, "node disconnected", err.Error()
+		case errors.Is(err, context.DeadlineExceeded):
+			code, outcome, msg = codes.DeadlineExceeded, "timed out", "timed out waiting for node get response"
+		}
+		c.logOutcome(caller, method, req.GetPodUid(), outcome)
+		return nil, status.Error(code, msg)
+	}
+	c.logOutcome(caller, method, req.GetPodUid(), "ok")
+	return resp, nil
 }
 
 func (c *Controller) push(ctx context.Context, caller, method, podUID string, push *portalsv1.ControllerPush, wait bool) (*portalsv1.PushAnswer, error) {

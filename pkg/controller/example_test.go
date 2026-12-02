@@ -190,6 +190,10 @@ func (f *fakeExampleCore) Push(ctx context.Context, push *portalsv1.ControllerPu
 	return nil, errors.New("unexpected push")
 }
 
+func (f *fakeExampleCore) Get(ctx context.Context, podUID string) (*portalsv1.GetResponse, error) {
+	return &portalsv1.GetResponse{PodUid: podUID}, nil
+}
+
 type fakeExampleTokenReviews struct {
 	expectedToken string
 	allowedSA     string
