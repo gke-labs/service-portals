@@ -63,6 +63,7 @@ type podEntry struct {
 	policy   *EgressPolicy
 	secrets  map[string]Secret
 	bound    bool
+	revision string
 }
 
 // BindingStore is a store keyed by pod UID that holds egress policy
@@ -183,7 +184,7 @@ func (s *BindingStore) loadFromDisk() error {
 			s.dropEntry(podUID, path, "missing policy")
 			continue
 		}
-		entry := &podEntry{identity: stored.GetIdentity(), policy: pol, bound: stored.GetBound(), secrets: make(map[string]Secret, len(stored.GetSecrets()))}
+		entry := &podEntry{identity: stored.GetIdentity(), policy: pol, bound: stored.GetBound(), revision: stored.GetRevision(), secrets: make(map[string]Secret, len(stored.GetSecrets()))}
 		for k, v := range stored.GetSecrets() {
 			entry.secrets[k] = Secret{value: bytes.Clone(v)}
 		}
@@ -205,6 +206,7 @@ func (s *BindingStore) saveLocked(podUID string, entry *podEntry) error {
 		Identity: entry.identity,
 		Policy:   entry.policy,
 		Bound:    entry.bound,
+		Revision: entry.revision,
 	}
 	if len(entry.secrets) > 0 {
 		stored.Secrets = make(map[string][]byte, len(entry.secrets))
@@ -263,7 +265,7 @@ func (s *BindingStore) Bind(ctx context.Context, req *PodPolicy) (*BindResponse,
 	defer s.mu.Unlock()
 
 	entry := s.pods[req.GetPodUid()]
-	newEntry := &podEntry{identity: req.GetIdentity(), policy: proto.Clone(policy).(*EgressPolicy), bound: true}
+	newEntry := &podEntry{identity: req.GetIdentity(), policy: proto.Clone(policy).(*EgressPolicy), bound: true, revision: req.GetRevision()}
 	if entry != nil {
 		newEntry.secrets = entry.secrets
 	} else {
@@ -305,6 +307,7 @@ func (s *BindingStore) InjectSecrets(ctx context.Context, req *PodSecrets) (*Inj
 		newEntry.identity = entry.identity
 		newEntry.policy = entry.policy
 		newEntry.bound = entry.bound
+		newEntry.revision = entry.revision
 	}
 	if err := s.saveLocked(req.GetPodUid(), newEntry); err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to persist secrets: %v", err)
@@ -402,11 +405,15 @@ func (s *BindingStore) Get(ctx context.Context, req *GetRequest) (*GetResponse, 
 		return &GetResponse{PodUid: req.GetPodUid(), Bound: false}, nil
 	}
 
+	accStatus, missing := s.acceptanceLocked(req.GetPodUid())
 	return &GetResponse{
-		PodUid:   req.GetPodUid(),
-		Identity: entry.identity,
-		Policy:   proto.Clone(entry.policy).(*EgressPolicy),
-		Bound:    true,
+		PodUid:         req.GetPodUid(),
+		Identity:       entry.identity,
+		Policy:         proto.Clone(entry.policy).(*EgressPolicy),
+		Bound:          true,
+		Status:         accStatus,
+		MissingSecrets: missing,
+		Revision:       entry.revision,
 	}, nil
 }
 

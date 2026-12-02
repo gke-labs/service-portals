@@ -82,6 +82,9 @@ message PodPolicy {
   // the policy names, or until the wait times out or is refused.
   // Set by the client.
   bool wait = 4;
+
+  // Opaque client-set policy revision string.
+  string revision = 5;
 }
 
 // PodSecrets defines named secret token bytes for a sandbox pod, keyed by pod UID.
@@ -221,6 +224,15 @@ message GetResponse {
   // Refusal reason if the binding was refused or invalid.
   // Set by the server.
   string refusal_reason = 9;
+
+  // Names of secrets referenced by the policy not yet provided to the node.
+  repeated string missing_secrets = 10;
+
+  // Indicates whether the pod sandbox is currently present on the node.
+  bool sandbox_present = 11;
+
+  // Opaque client-set policy revision string of the bound policy.
+  string revision = 12;
 }
 
 // NodeMessage is sent by a node agent to the controller over the node stream.
@@ -240,6 +252,9 @@ message NodeMessage {
     // Answer to a push received from the controller.
     // Set by the node agent.
     PushAnswer answer = 3;
+
+    // Answer to a Get query received from the controller.
+    GetAnswer get_answer = 4;
   }
 }
 
@@ -290,6 +305,13 @@ message PushAnswer {
   repeated string missing_secrets = 5;
 }
 
+// GetAnswer correlates with a ControllerGet query and returns the pod's binding state.
+message GetAnswer {
+  string request_id = 1;
+  GetResponse response = 2;
+  string error = 3;
+}
+
 // ControllerMessage is sent by the controller to a connected node agent over the node stream.
 message ControllerMessage {
   // The specific payload sent from the controller to the node agent.
@@ -298,7 +320,16 @@ message ControllerMessage {
     // A push delivered to the node.
     // Set by the controller.
     ControllerPush push = 1;
+
+    // A Get query delivered to the node.
+    ControllerGet get = 2;
   }
+}
+
+// ControllerGet queries the node agent for the current binding state of a pod.
+message ControllerGet {
+  string request_id = 1;
+  string pod_uid = 2;
 }
 
 // ControllerPush delivers a policy, full set of secrets, or unbind operation for a pod to the node.
@@ -346,5 +377,8 @@ message StoredBinding {
 
   // Indicates whether a binding entry exists for the pod.
   bool bound = 5;
+
+  // Opaque client-set policy revision string.
+  string revision = 6;
 }
 

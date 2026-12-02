@@ -635,7 +635,7 @@ func TestBindingStore_DurabilityAcrossRestart(t *testing.T) {
 
 	s1 := mustNewStore(t, storeDir)
 	pol := validTestPolicy()
-	if _, err := s1.Bind(ctx, &PodPolicy{PodUid: "pod-1", Identity: "user@example.com", Policy: pol}); err != nil {
+	if _, err := s1.Bind(ctx, &PodPolicy{PodUid: "pod-1", Identity: "user@example.com", Policy: pol, Revision: "rev-1"}); err != nil {
 		t.Fatalf("Bind failed: %v", err)
 	}
 	if _, err := s1.InjectSecrets(ctx, &PodSecrets{
@@ -665,10 +665,10 @@ func TestBindingStore_DurabilityAcrossRestart(t *testing.T) {
 		t.Errorf("expected secret resolved, got %q (ok=%v)", sec.Bytes(), ok)
 	}
 
-	// Get should report bound
+	// Get should report bound with persisted revision and accepted status
 	getResp, err := s2.Get(ctx, &GetRequest{PodUid: "pod-1"})
-	if err != nil || !getResp.GetBound() || getResp.GetIdentity() != "user@example.com" {
-		t.Errorf("expected Get bound=true with identity user@example.com, got %v (err=%v)", getResp, err)
+	if err != nil || !getResp.GetBound() || getResp.GetIdentity() != "user@example.com" || getResp.GetRevision() != "rev-1" || getResp.GetStatus() != AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED || len(getResp.GetMissingSecrets()) != 0 {
+		t.Errorf("unexpected restored Get response: %v (err=%v)", getResp, err)
 	}
 }
 
@@ -1101,5 +1101,43 @@ func TestBindingStore_WaitMissingSecrets(t *testing.T) {
 	}
 	if len(bindRespNoWait.GetMissingSecrets()) != 0 {
 		t.Errorf("missing secrets = %v, want empty", bindRespNoWait.GetMissingSecrets())
+	}
+}
+
+func TestBindingStore_GetStateAndRevision(t *testing.T) {
+	ctx := t.Context()
+	store := mustNewStore(t, "")
+
+	// Unbound pod: Bound=false, Status=UNSPECIFIED
+	resp, err := store.Get(ctx, &GetRequest{PodUid: "pod-1"})
+	if err != nil {
+		t.Fatalf("Get unbound failed: %v", err)
+	}
+	if resp.GetBound() || resp.GetStatus() != AcceptanceStatus_ACCEPTANCE_STATUS_UNSPECIFIED || resp.GetRevision() != "" || len(resp.GetMissingSecrets()) != 0 {
+		t.Fatalf("unexpected unbound Get: %+v", resp)
+	}
+
+	// Bound pod missing secret: PENDING with missing_secrets and revision
+	if _, err := store.Bind(ctx, &PodPolicy{PodUid: "pod-1", Policy: validTestPolicy(), Revision: "rev-1"}); err != nil {
+		t.Fatalf("Bind failed: %v", err)
+	}
+	resp, err = store.Get(ctx, &GetRequest{PodUid: "pod-1"})
+	if err != nil {
+		t.Fatalf("Get pending failed: %v", err)
+	}
+	if !resp.GetBound() || resp.GetStatus() != AcceptanceStatus_ACCEPTANCE_STATUS_PENDING || resp.GetRevision() != "rev-1" || !slices.Equal(resp.GetMissingSecrets(), []string{"github-token"}) {
+		t.Fatalf("unexpected pending Get: %+v", resp)
+	}
+
+	// InjectSecrets preserves revision and moves status to ACCEPTED
+	if _, err := store.InjectSecrets(ctx, &PodSecrets{PodUid: "pod-1", Secrets: map[string][]byte{"github-token": []byte("tok")}}); err != nil {
+		t.Fatalf("InjectSecrets failed: %v", err)
+	}
+	resp, err = store.Get(ctx, &GetRequest{PodUid: "pod-1"})
+	if err != nil {
+		t.Fatalf("Get accepted failed: %v", err)
+	}
+	if !resp.GetBound() || resp.GetStatus() != AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED || resp.GetRevision() != "rev-1" || len(resp.GetMissingSecrets()) != 0 {
+		t.Fatalf("unexpected accepted Get: %+v", resp)
 	}
 }

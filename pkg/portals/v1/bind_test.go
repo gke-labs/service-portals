@@ -116,6 +116,9 @@ func TestControllerPush_FmtRedaction(t *testing.T) {
 			t.Errorf("fmt verb output of ControllerMessage (%q) expected [REDACTED]", text)
 		}
 	}
+	if msgStr := fmt.Sprint(&ControllerMessage{Payload: &ControllerMessage_Get{Get: &ControllerGet{RequestId: "req-1", PodUid: "pod-1"}}}); !strings.Contains(msgStr, "req-1") || !strings.Contains(msgStr, "pod-1") {
+		t.Errorf("ControllerMessage_Get format = %q, want req-1 and pod-1", msgStr)
+	}
 }
 
 func TestStoredBinding_FmtRedaction(t *testing.T) {
@@ -126,7 +129,8 @@ func TestStoredBinding_FmtRedaction(t *testing.T) {
 		Secrets: map[string][]byte{
 			"gh-token": []byte(secretToken),
 		},
-		Bound: true,
+		Bound:    true,
+		Revision: "rev-42",
 	}
 
 	// Verify that the proto descriptor marks the secrets field with debug_redact = true.
@@ -149,8 +153,8 @@ func TestStoredBinding_FmtRedaction(t *testing.T) {
 		if strings.Contains(text, secretToken) {
 			t.Errorf("fmt verb output of StoredBinding (%q) leaked secret token", text)
 		}
-		if !strings.Contains(text, "[REDACTED]") {
-			t.Errorf("fmt verb output of StoredBinding (%q) expected [REDACTED]", text)
+		if !strings.Contains(text, "[REDACTED]") || !strings.Contains(text, "rev-42") {
+			t.Errorf("fmt verb output of StoredBinding (%q) expected [REDACTED] and rev-42", text)
 		}
 	}
 }

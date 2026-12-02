@@ -26,6 +26,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -44,6 +45,8 @@ type fakeControllerServer struct {
 	declCh     chan []string
 	answerCh   chan *portalsv1.PushAnswer
 	pushCh     chan *portalsv1.ControllerPush
+	getCh      chan *portalsv1.ControllerGet
+	getAnsCh   chan *portalsv1.GetAnswer
 	dropStream chan struct{}
 }
 
@@ -52,6 +55,8 @@ func newFakeControllerServer() *fakeControllerServer {
 		declCh:     make(chan []string, 10),
 		answerCh:   make(chan *portalsv1.PushAnswer, 10),
 		pushCh:     make(chan *portalsv1.ControllerPush, 10),
+		getCh:      make(chan *portalsv1.ControllerGet, 10),
+		getAnsCh:   make(chan *portalsv1.GetAnswer, 10),
 		dropStream: make(chan struct{}, 1),
 	}
 }
@@ -81,6 +86,8 @@ func (s *fakeControllerServer) Stream(stream portalsv1.NodeStreamService_StreamS
 				s.declCh <- payload.Declaration.GetPodUids()
 			case *portalsv1.NodeMessage_Answer:
 				s.answerCh <- payload.Answer
+			case *portalsv1.NodeMessage_GetAnswer_:
+				s.getAnsCh <- payload.GetAnswer_
 			}
 		}
 	}()
@@ -96,6 +103,12 @@ func (s *fakeControllerServer) Stream(stream portalsv1.NodeStreamService_StreamS
 		case push := <-s.pushCh:
 			if err := stream.Send(&portalsv1.ControllerMessage{
 				Payload: &portalsv1.ControllerMessage_Push{Push: push},
+			}); err != nil {
+				return err
+			}
+		case get := <-s.getCh:
+			if err := stream.Send(&portalsv1.ControllerMessage{
+				Payload: &portalsv1.ControllerMessage_Get{Get: get},
 			}); err != nil {
 				return err
 			}
@@ -418,14 +431,50 @@ func TestControllerClient_LifecycleAndAcceptance(t *testing.T) {
 		}
 	}
 	sendPush(&portalsv1.ControllerPush{PushId: "push-6a", Action: &portalsv1.ControllerPush_Policy{
-		Policy: &portalsv1.PodPolicy{PodUid: "pod-prebound", Policy: policyWithSecrets},
+		Policy: &portalsv1.PodPolicy{PodUid: "pod-prebound", Policy: policyWithSecrets, Revision: "rev-pre"},
 	}}, portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING)
+
+	sendGet := func(reqID, podUID string) *portalsv1.GetAnswer {
+		t.Helper()
+		fakeController.getCh <- &portalsv1.ControllerGet{RequestId: reqID, PodUid: podUID}
+		select {
+		case ans := <-fakeController.getAnsCh:
+			if ans.GetRequestId() != reqID {
+				t.Fatalf("get request_id = %q, want %q", ans.GetRequestId(), reqID)
+			}
+			return ans
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for get %s answer", reqID)
+			return nil
+		}
+	}
+
+	// Pre-bound pod before sandbox registration: sandbox_present=false, revision & missing_secrets populated
+	if ans := sendGet("get-1", "pod-prebound"); ans.GetError() != "" || !ans.GetResponse().GetBound() ||
+		ans.GetResponse().GetSandboxPresent() || ans.GetResponse().GetRevision() != "rev-pre" ||
+		ans.GetResponse().GetStatus() != portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING ||
+		!slices.Equal(ans.GetResponse().GetMissingSecrets(), []string{"token-1", "token-2"}) {
+		t.Fatalf("unexpected pre-bound get answer: %+v", ans)
+	}
+
 	sendPush(&portalsv1.ControllerPush{PushId: "push-6b", Action: &portalsv1.ControllerPush_Secrets{
 		Secrets: &portalsv1.PodSecrets{PodUid: "pod-prebound", Secrets: map[string][]byte{"token-1": []byte("pre-1"), "token-2": []byte("pre-2")}},
 	}}, portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED)
 
-	pm.AddOrUpdatePod(&PodInfo{UID: "pod-prebound", IPs: []string{"10.0.0.4"}})
+	pm.AddOrUpdatePod(&PodInfo{UID: "pod-prebound", Namespace: "ns-a", Name: "sbx-1", IPs: []string{"10.0.0.4"}})
 	<-fakeController.declCh
+
+	// After AddOrUpdatePod + secrets: sandbox_present=true, metadata populated, status ACCEPTED
+	if ans := sendGet("get-2", "pod-prebound"); ans.GetError() != "" || !ans.GetResponse().GetSandboxPresent() ||
+		ans.GetResponse().GetNamespace() != "ns-a" || ans.GetResponse().GetName() != "sbx-1" ||
+		!slices.Equal(ans.GetResponse().GetIps(), []string{"10.0.0.4"}) || ans.GetResponse().GetRevision() != "rev-pre" ||
+		ans.GetResponse().GetStatus() != portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED || len(ans.GetResponse().GetMissingSecrets()) != 0 {
+		t.Fatalf("unexpected registered get answer: %+v", ans)
+	}
+	if ans := sendGet("get-err", ""); ans.GetError() == "" || ans.GetResponse() != nil {
+		t.Fatalf("expected error for empty pod_uid get, got %+v", ans)
+	}
+
 	if pod, pol, err := NewEgressHandler(pm, store, nil, nil).resolveCaller(parseRemoteAddr("10.0.0.4:12345")); err != nil || pod.UID != "pod-prebound" || pol == nil {
 		t.Fatalf("expected pre-bound policy active on registration, got pod=%+v pol=%v err=%v", pod, pol, err)
 	}
