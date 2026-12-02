@@ -133,6 +133,8 @@ func (s *Server) Stream(stream portalsv1.NodeStreamService_StreamServer) error {
 		log.Info("controller: node stream disconnected", "node", node)
 	}()
 
+	s.drainPending(ns, "")
+
 	errCh := make(chan error, 1)
 	go func() {
 		for {
@@ -163,19 +165,28 @@ func (s *Server) Stream(stream portalsv1.NodeStreamService_StreamServer) error {
 				}
 			}
 			s.deliverPod(p.podUID)
-			s.mu.Lock()
-			var other string
-			for uid := range s.pending {
-				if uid != p.podUID && ns.pods[uid] {
-					other = uid
-					break
-				}
-			}
-			s.mu.Unlock()
-			if other != "" {
-				s.deliverPod(other)
-			}
+			s.drainPending(ns, p.podUID)
 		}
+	}
+}
+
+func (s *Server) drainPending(ns *nodeStream, skipUID string) {
+	if len(ns.sendCh) == cap(ns.sendCh) {
+		return
+	}
+	s.mu.Lock()
+	var uids []string
+	for uid, pushes := range s.pending {
+		if uid != skipUID && slices.ContainsFunc(pushes, func(p *pendingPush) bool { return p.sentStream == nil && !p.dropped }) {
+			uids = append(uids, uid)
+		}
+	}
+	s.mu.Unlock()
+	for _, uid := range uids {
+		if len(ns.sendCh) == cap(ns.sendCh) {
+			return
+		}
+		s.deliverPod(uid)
 	}
 }
 
@@ -298,7 +309,7 @@ func (s *Server) deliverPod(podUID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ns, ok := s.nodes[node]
-	if !ok || !ns.pods[podUID] {
+	if !ok {
 		return
 	}
 	for _, p := range s.pending[podUID] {

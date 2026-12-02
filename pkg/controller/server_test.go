@@ -1076,3 +1076,86 @@ func TestTimeout_ServerToControllerDeadlineExceeded(t *testing.T) {
 		t.Fatalf("expected codes.DeadlineExceeded, got %v: %v", status.Code(err), err)
 	}
 }
+
+func TestPush_DeliveredBeforePodDeclaration(t *testing.T) {
+	lookup := &fakeLookup{}
+	s, client := startTestServer(t, lookup, time.Minute)
+	stream, cancel := openStream(t, client, "node-1", "")
+	defer cancel()
+
+	waitUntil := func(cond func() bool, msg string) {
+		t.Helper()
+		for range 50 {
+			s.mu.Lock()
+			ok := cond()
+			s.mu.Unlock()
+			if ok {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal(msg)
+	}
+	waitUntil(func() bool { return s.nodes["node-1"] != nil }, "node-1 stream did not register")
+
+	// Queue secrets before scheduling, then schedule + PodChanged without any declaration.
+	if _, err := s.Push(t.Context(), &portalsv1.ControllerPush{PushId: "pre-secrets", Action: &portalsv1.ControllerPush_Secrets{
+		Secrets: &portalsv1.PodSecrets{PodUid: "pod-pre", Secrets: map[string][]byte{"k": []byte("v")}},
+	}}, false); err != nil {
+		t.Fatalf("secrets Push failed: %v", err)
+	}
+	lookup.set("pod-pre", "node-1")
+	s.PodChanged("pod-pre")
+	if msg, err := stream.Recv(); err != nil || msg.GetPush().GetPushId() != "pre-secrets" {
+		t.Fatalf("got %v err=%v, want pre-secrets", msg.GetPush().GetPushId(), err)
+	}
+
+	// Direct policy push with wait=true succeeds before any PodDeclaration/PodUpdate.
+	go func() {
+		if msg, err := stream.Recv(); err == nil {
+			_ = stream.Send(&portalsv1.NodeMessage{Payload: &portalsv1.NodeMessage_Answer{Answer: &portalsv1.PushAnswer{
+				PushId: msg.GetPush().GetPushId(), PodUid: "pod-pre", Status: portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED,
+			}}})
+		}
+	}()
+	ans, err := s.Push(t.Context(), &portalsv1.ControllerPush{PushId: "pre-policy", Action: &portalsv1.ControllerPush_Policy{
+		Policy: &portalsv1.PodPolicy{PodUid: "pod-pre", Identity: "user"},
+	}}, true)
+	if err != nil || ans.GetStatus() != portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED {
+		t.Fatalf("policy Push got ans=%v err=%v, want ACCEPTED", ans, err)
+	}
+
+	// ns.pods stays false until PodUpdate reports the sandbox.
+	s.mu.Lock()
+	if s.nodes["node-1"].pods["pod-pre"] {
+		s.mu.Unlock()
+		t.Fatal("ns.pods[pod-pre] should be false before PodUpdate")
+	}
+	s.mu.Unlock()
+	if err := stream.Send(&portalsv1.NodeMessage{Payload: &portalsv1.NodeMessage_Update{Update: &portalsv1.PodUpdate{AddedPodUids: []string{"pod-pre"}}}}); err != nil {
+		t.Fatalf("send update failed: %v", err)
+	}
+	waitUntil(func() bool { return s.nodes["node-1"].pods["pod-pre"] }, "ns.pods[pod-pre] should be true after PodUpdate")
+}
+
+func TestPush_QueuedDeliveredOnStreamConnect(t *testing.T) {
+	lookup := &fakeLookup{}
+	lookup.set("pod-queued", "node-1")
+	s, client := startTestServer(t, lookup, time.Minute)
+	for _, p := range []*portalsv1.ControllerPush{
+		{PushId: "q-1", Action: &portalsv1.ControllerPush_Policy{Policy: &portalsv1.PodPolicy{PodUid: "pod-queued", Identity: "user"}}},
+		{PushId: "q-2", Action: &portalsv1.ControllerPush_Secrets{Secrets: &portalsv1.PodSecrets{PodUid: "pod-queued", Secrets: map[string][]byte{"k": []byte("v")}}}},
+	} {
+		if _, err := s.Push(t.Context(), p, false); err != nil {
+			t.Fatalf("Push %s failed: %v", p.GetPushId(), err)
+		}
+	}
+
+	stream, cancel := openStream(t, client, "node-1", "")
+	defer cancel()
+	for _, want := range []string{"q-1", "q-2"} {
+		if msg, err := stream.Recv(); err != nil || msg.GetPush().GetPushId() != want {
+			t.Fatalf("got %v err=%v, want %q", msg.GetPush().GetPushId(), err, want)
+		}
+	}
+}

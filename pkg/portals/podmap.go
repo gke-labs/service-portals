@@ -128,16 +128,15 @@ func (pm *PodMap) RemovePod(uid string) {
 func (pm *PodMap) SynchronizePods(pods []PodInfo) {
 	pm.mu.Lock()
 	active := make(map[string]bool, len(pods))
-	activeUIDs := make([]string, 0, len(pods))
 	changed := false
 	for i := range pods {
 		active[pods[i].UID] = true
-		activeUIDs = append(activeUIDs, pods[i].UID)
 		if _, exists := pm.byUID[pods[i].UID]; !exists && pods[i].UID != "" {
 			changed = true
 		}
 		pm.addOrUpdateLocked(&pods[i])
 	}
+	var removed []string
 	for uid, pod := range pm.byUID {
 		if !active[uid] {
 			for _, ip := range pod.IPs {
@@ -146,6 +145,7 @@ func (pm *PodMap) SynchronizePods(pods []PodInfo) {
 				}
 			}
 			delete(pm.byUID, uid)
+			removed = append(removed, uid)
 			changed = true
 		}
 	}
@@ -156,7 +156,9 @@ func (pm *PodMap) SynchronizePods(pods []PodInfo) {
 	pm.mu.Unlock()
 
 	if store != nil {
-		store.DropAbsent(activeUIDs)
+		for _, uid := range removed {
+			store.RemovePod(uid)
+		}
 	}
 }
 
