@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -1139,5 +1140,42 @@ func TestBindingStore_GetStateAndRevision(t *testing.T) {
 	}
 	if !resp.GetBound() || resp.GetStatus() != AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED || resp.GetRevision() != "rev-1" || len(resp.GetMissingSecrets()) != 0 {
 		t.Fatalf("unexpected accepted Get: %+v", resp)
+	}
+}
+
+func TestBindingStore_DropExpiredAbsent(t *testing.T) {
+	ctx, dir := t.Context(), filepath.Join(t.TempDir(), "bindings")
+	s := mustNewStore(t, dir)
+	for _, uid := range []string{"stale", "rebound", "refreshed"} {
+		if _, err := s.Bind(ctx, &PodPolicy{PodUid: uid, Policy: validTestPolicy()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.InjectSecrets(ctx, &PodSecrets{PodUid: "secrets-only", Secrets: map[string][]byte{"k": []byte("v")}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range s.pods {
+		e.updatedAt = time.Now().Add(-6 * time.Minute)
+	}
+	// Re-bind and secret refresh each reset updatedAt.
+	if _, err := s.Bind(ctx, &PodPolicy{PodUid: "rebound", Policy: validTestPolicy()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.InjectSecrets(ctx, &PodSecrets{PodUid: "refreshed", Secrets: map[string][]byte{"k": []byte("v2")}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.DropExpiredAbsent(time.Now().Add(-5*time.Minute), nil); !slices.Equal(got, []string{"secrets-only", "stale"}) {
+		t.Fatalf("sweep = %v, want [secrets-only stale]", got)
+	}
+	if _, ok := s.ResolveSecret("secrets-only", "k"); ok || s.Policy("stale") != nil {
+		t.Fatal("expired entries still in memory")
+	}
+	// Reloaded entries get a fresh updatedAt on loadFromDisk.
+	s2 := mustNewStore(t, dir)
+	if got := s2.DropExpiredAbsent(time.Now().Add(-5*time.Minute), nil); len(got) != 0 {
+		t.Fatalf("loaded entries dropped early: %v", got)
+	}
+	if got := s2.DropExpiredAbsent(time.Now().Add(time.Second), nil); !slices.Equal(got, []string{"rebound", "refreshed"}) {
+		t.Fatalf("loaded entries not dropped past TTL: %v", got)
 	}
 }

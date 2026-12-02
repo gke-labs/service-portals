@@ -16,14 +16,19 @@ package portals
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	portalsv1 "github.com/gke-labs/service-portals/pkg/portals/v1"
+	"k8s.io/klog/v2"
+	"k8s.io/klog/v2/textlogger"
 )
 
 func TestPodMapAddAndLookup(t *testing.T) {
@@ -329,5 +334,57 @@ func TestPodMap_BindingStoreIntegration(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(storeDir, "pod-prebound.pb")); err != nil {
 		t.Errorf("pod-prebound.pb missing on disk after SynchronizePods: %v", err)
+	}
+}
+
+func TestPodMap_PreboundGC(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "store")
+	store, err := portalsv1.NewBindingStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm := NewPodMap()
+	pm.SetBindingStore(store)
+	pol := &portalsv1.EgressPolicy{Rules: []*portalsv1.EgressRule{{Https: &portalsv1.HttpsRule{Hostnames: []string{"api.example.com"}}}}}
+	for uid, sec := range map[string]string{"pod-never": "never-secret", "pod-started": "started-secret"} {
+		if _, err := store.Bind(t.Context(), &portalsv1.PodPolicy{PodUid: uid, Policy: pol}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.InjectSecrets(t.Context(), &portalsv1.PodSecrets{PodUid: uid, Secrets: map[string][]byte{"tok": []byte(sec)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pm.AddOrUpdatePod(&PodInfo{UID: "pod-started", IPs: []string{"10.0.0.10"}})
+
+	var logBuf bytes.Buffer
+	gcCtx, cancel := context.WithCancel(klog.NewContext(t.Context(), textlogger.NewLogger(textlogger.NewConfig(textlogger.Output(&logBuf)))))
+	expired := time.Now().Add(defaultPreboundTTL + time.Second)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pm.runPreboundGC(gcCtx, defaultPreboundTTL, 5*time.Millisecond, func() time.Time { return expired })
+	}()
+	for range 100 {
+		if store.Policy("pod-never") == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	_, hasSec := store.ResolveSecret("pod-never", "tok")
+	if _, err := os.Stat(filepath.Join(dir, "pod-never.pb")); !os.IsNotExist(err) || store.Policy("pod-never") != nil || hasSec {
+		t.Fatalf("pod-never not GC'd from memory and disk: err=%v hasSec=%v", err, hasSec)
+	}
+	if store.Policy("pod-started") == nil {
+		t.Fatal("active pod-started must not be GC'd")
+	}
+	if s := logBuf.String(); !strings.Contains(s, "pod-never") || strings.Contains(s, "never-secret") || strings.Contains(s, "started-secret") {
+		t.Fatalf("unexpected GC log: %q", s)
+	}
+	pm.RemovePod("pod-started")
+	if _, err := os.Stat(filepath.Join(dir, "pod-started.pb")); !os.IsNotExist(err) || store.Policy("pod-started") != nil {
+		t.Fatalf("pod-started not cleaned up by RemovePod: err=%v", err)
 	}
 }
