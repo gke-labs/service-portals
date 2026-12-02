@@ -17,6 +17,7 @@ package portals
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -134,7 +135,7 @@ func sleepBackoff(ctx context.Context, backoff *time.Duration, max time.Duration
 }
 
 func handleStream(ctx context.Context, stream portalsv1.NodeStreamService_StreamClient, cfg controllerClientConfig, changeCh <-chan struct{}) error {
-	ansCh := make(chan *portalsv1.PushAnswer, 64)
+	sendCh := make(chan *portalsv1.NodeMessage, 64)
 	errCh := make(chan error, 1)
 
 	go func() {
@@ -144,13 +145,23 @@ func handleStream(ctx context.Context, stream portalsv1.NodeStreamService_Stream
 				errCh <- err
 				return
 			}
-			push := msg.GetPush()
-			if push == nil {
+			var out *portalsv1.NodeMessage
+			switch p := msg.GetPayload().(type) {
+			case *portalsv1.ControllerMessage_Push:
+				if p.Push == nil {
+					continue
+				}
+				out = &portalsv1.NodeMessage{Payload: &portalsv1.NodeMessage_Answer{Answer: handlePush(ctx, cfg.store, p.Push)}}
+			case *portalsv1.ControllerMessage_Get:
+				if p.Get == nil {
+					continue
+				}
+				out = &portalsv1.NodeMessage{Payload: &portalsv1.NodeMessage_GetAnswer_{GetAnswer_: handleGet(ctx, cfg.pm, cfg.store, p.Get)}}
+			default:
 				continue
 			}
-			ans := handlePush(ctx, cfg.store, push)
 			select {
-			case ansCh <- ans:
+			case sendCh <- out:
 			case <-ctx.Done():
 				return
 			}
@@ -167,14 +178,31 @@ func handleStream(ctx context.Context, stream portalsv1.NodeStreamService_Stream
 			if err := sendDeclaration(stream, cfg.pm); err != nil {
 				return err
 			}
-		case ans := <-ansCh:
-			if err := stream.Send(&portalsv1.NodeMessage{
-				Payload: &portalsv1.NodeMessage_Answer{Answer: ans},
-			}); err != nil {
+		case out := <-sendCh:
+			if err := stream.Send(out); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+func handleGet(ctx context.Context, pm *PodMap, store *portalsv1.BindingStore, req *portalsv1.ControllerGet) *portalsv1.GetAnswer {
+	ans := &portalsv1.GetAnswer{RequestId: req.GetRequestId()}
+	resp, err := store.Get(ctx, &portalsv1.GetRequest{PodUid: req.GetPodUid()})
+	if err != nil {
+		ans.Error = status.Convert(err).Message()
+		return ans
+	}
+	if pm != nil {
+		if pod, ok := pm.podByUID(req.GetPodUid()); ok {
+			resp.SandboxPresent = true
+			resp.Namespace = pod.Namespace
+			resp.Name = pod.Name
+			resp.Ips = slices.Clone(pod.IPs)
+		}
+	}
+	ans.Response = resp
+	return ans
 }
 
 func extractPodUID(push *portalsv1.ControllerPush) string {

@@ -86,6 +86,8 @@ func (x *ControllerMessage) Format(f fmt.State, c rune) {
 		switch payload := x.GetPayload().(type) {
 		case *ControllerMessage_Push:
 			fmt.Fprintf(&b, "push:<%v>", payload.Push)
+		case *ControllerMessage_Get:
+			fmt.Fprintf(&b, "get:<%v>", payload.Get)
 		}
 	}
 	if _, err := io.WriteString(f, b.String()); err != nil {
@@ -104,7 +106,7 @@ func (x *StoredBinding) Format(f fmt.State, c rune) {
 	if x == nil {
 		b.WriteString("<nil>")
 	} else {
-		fmt.Fprintf(&b, "pod_uid:%q identity:%q policy:<%v> bound:%v", x.GetPodUid(), x.GetIdentity(), x.GetPolicy(), x.GetBound())
+		fmt.Fprintf(&b, "pod_uid:%q identity:%q policy:<%v> bound:%v revision:%q", x.GetPodUid(), x.GetIdentity(), x.GetPolicy(), x.GetBound(), x.GetRevision())
 		if len(x.GetSecrets()) > 0 {
 			keys := make([]string, 0, len(x.GetSecrets()))
 			for k := range x.GetSecrets() {

@@ -182,6 +182,13 @@ func (pm *PodMap) HasPod(uid string) bool {
 	return ok
 }
 
+func (pm *PodMap) podByUID(uid string) (*PodInfo, bool) {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	pod, ok := pm.byUID[uid]
+	return pod, ok
+}
+
 // Watch registers a channel to receive notifications when pods change on the node.
 // Non-blocking send ensures a 1-slot channel coalesces rapid changes.
 func (pm *PodMap) Watch(ch chan struct{}) func() {
