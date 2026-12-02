@@ -107,6 +107,27 @@ message PodSecrets {
   bool wait = 3;
 }
 
+// BindRequest combines policy and optional secrets for a client Bind call.
+// Note: protobuf-go does not honour debug_redact in String() or prototext, so this
+// message must never be logged or passed to a logger as a value; Format only
+// covers fmt verbs.
+message BindRequest {
+  // Pod UID identifying the target sandbox pod.
+  string pod_uid = 1;
+
+  // Egress policy defining permitted outbound network destinations and credential swaps.
+  EgressPolicy policy = 2;
+
+  // Map of secret name to raw secret bytes.
+  map<string, bytes> secrets = 3 [debug_redact = true];
+
+  // If true, wait until the node accepts the policy and all referenced secrets.
+  bool wait = 4;
+
+  // Opaque client-set policy revision string.
+  string revision = 5;
+}
+
 // BindResponse reports the outcome of a Bind call.
 message BindResponse {
   // Pod UID identifying the sandbox pod.
