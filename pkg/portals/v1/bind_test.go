@@ -159,6 +159,26 @@ func TestStoredBinding_FmtRedaction(t *testing.T) {
 	}
 }
 
+func TestBindRequest_FmtRedaction(t *testing.T) {
+	const secretToken = "ghp_bind_request_secret_token_77777"
+	req := &BindRequest{PodUid: "pod-bind-1", Secrets: map[string][]byte{"gh-token": []byte(secretToken)}, Wait: true, Revision: "rev-7"}
+	fd := req.ProtoReflect().Descriptor().Fields().ByName("secrets")
+	if fd == nil {
+		t.Fatal("secrets field not found in BindRequest descriptor")
+	}
+	if opts, ok := fd.Options().(*descriptorpb.FieldOptions); !ok || !opts.GetDebugRedact() {
+		t.Errorf("expected secrets field to have debug_redact = true, got %v", opts.GetDebugRedact())
+	}
+	for _, text := range []string{fmt.Sprint(req), fmt.Sprintf("%v", req), fmt.Sprintf("%+v", req), fmt.Sprintf("%s", req)} {
+		if strings.Contains(text, secretToken) || !strings.Contains(text, "[REDACTED]") || !strings.Contains(text, "rev-7") {
+			t.Errorf("fmt output of BindRequest (%q) must redact secret and include rev-7", text)
+		}
+	}
+	if got := fmt.Sprint((*BindRequest)(nil)); got != "<nil>" {
+		t.Errorf("fmt.Sprint(nil *BindRequest) = %q, want <nil>", got)
+	}
+}
+
 func TestMessages_RoundTrip(t *testing.T) {
 	tests := []struct {
 		name string

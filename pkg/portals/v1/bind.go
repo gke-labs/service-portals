@@ -17,6 +17,8 @@ package portalsv1
 import (
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -115,6 +117,30 @@ func (x *StoredBinding) Format(f fmt.State, c rune) {
 			sort.Strings(keys)
 			b.WriteString(" secrets:{")
 			for i, k := range keys {
+				if i > 0 {
+					b.WriteString(" ")
+				}
+				fmt.Fprintf(&b, "%s:[REDACTED]", k)
+			}
+			b.WriteString("}")
+		}
+	}
+	if _, err := io.WriteString(f, b.String()); err != nil {
+		return
+	}
+}
+
+// Format implements fmt.Formatter so secret token bytes are redacted for fmt verbs.
+// protobuf-go does not honour debug_redact in String() or prototext.
+func (x *BindRequest) Format(f fmt.State, c rune) {
+	var b strings.Builder
+	if x == nil {
+		b.WriteString("<nil>")
+	} else {
+		fmt.Fprintf(&b, "pod_uid:%q policy:<%v> wait:%v revision:%q", x.GetPodUid(), x.GetPolicy(), x.GetWait(), x.GetRevision())
+		if len(x.GetSecrets()) > 0 {
+			b.WriteString(" secrets:{")
+			for i, k := range slices.Sorted(maps.Keys(x.GetSecrets())) {
 				if i > 0 {
 					b.WriteString(" ")
 				}

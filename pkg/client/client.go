@@ -15,9 +15,9 @@
 // Package client provides a Go client for sandbox controllers to bind egress
 // policies and inject credentials for sandbox pods via the Service Portal Controller.
 //
-// Bind pushes the egress policy and any companion secrets (synchronously by
-// default, or asynchronously with WithWait(false)), and Get queries a pod's live
-// binding state.
+// Bind pushes the egress policy and any companion secrets (synchronously when
+// BindRequest.Wait is true, or non-blocking when false), and Get queries a
+// pod's live binding state.
 //
 // PodPolicy.identity is omitted from this client API because sandbox controllers
 // do not require it. Workload identity is established through "Duck Identity"
@@ -138,41 +138,15 @@ func (c *Client) authenticatedContext(ctx context.Context) (context.Context, err
 	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token), nil
 }
 
-// BindOption configures a Bind call.
-type BindOption func(*bindOptions)
-
-type bindOptions struct {
-	wait     bool
-	revision string
-}
-
-// WithWait controls whether Bind waits for node acceptance before returning.
-// Defaults to true; when false, ACCEPTANCE_STATUS_PENDING is treated as success.
-func WithWait(wait bool) BindOption {
-	return func(o *bindOptions) {
-		o.wait = wait
-	}
-}
-
-// WithRevision sets the opaque policy revision on PodPolicy.
-func WithRevision(revision string) BindOption {
-	return func(o *bindOptions) {
-		o.revision = revision
-	}
-}
-
-// Bind binds an egress policy and any companion secrets to the pod identified by podUID.
-// It executes the complete binding sequence: pushing the policy, then pushing secrets
-// if any are provided. By default (WithWait(true)), Bind waits for node acceptance and
-// returns *StatusError on a pending or refused final status. With WithWait(false),
-// ACCEPTANCE_STATUS_PENDING is treated as success while ACCEPTANCE_STATUS_REFUSED still
-// returns *StatusError.
-func (c *Client) Bind(ctx context.Context, podUID string, policy *portalsv1.EgressPolicy, secrets map[string][]byte, opts ...BindOption) error {
-	cfg := bindOptions{wait: true}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
+// Bind binds an egress policy and any companion secrets to the pod in req.
+// It executes the complete binding sequence: pushing the policy, then pushing
+// secrets if any are provided. When req.Wait is true, Bind waits for node
+// acceptance and returns *StatusError on a pending or refused final status.
+// When req.Wait is false, ACCEPTANCE_STATUS_PENDING is treated as success while
+// ACCEPTANCE_STATUS_REFUSED still returns *StatusError.
+func (c *Client) Bind(ctx context.Context, req *portalsv1.BindRequest) error {
+	if req == nil {
+		return errors.New("bind request is required")
 	}
 
 	bindCtx, err := c.authenticatedContext(ctx)
@@ -180,11 +154,14 @@ func (c *Client) Bind(ctx context.Context, podUID string, policy *portalsv1.Egre
 		return err
 	}
 
+	secrets := req.GetSecrets()
+	wait := req.GetWait()
+
 	bindResp, err := c.client.Bind(bindCtx, &portalsv1.PodPolicy{
-		PodUid:   podUID,
-		Policy:   policy,
-		Wait:     cfg.wait,
-		Revision: cfg.revision,
+		PodUid:   req.GetPodUid(),
+		Policy:   req.GetPolicy(),
+		Wait:     wait,
+		Revision: req.GetRevision(),
 	})
 	if err != nil {
 		return fmt.Errorf("bind RPC failed: %w", err)
@@ -202,7 +179,7 @@ func (c *Client) Bind(ctx context.Context, podUID string, policy *portalsv1.Egre
 		}
 	case portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING:
 		if len(secrets) == 0 {
-			if !cfg.wait {
+			if !wait {
 				return nil
 			}
 			return &StatusError{
@@ -227,9 +204,9 @@ func (c *Client) Bind(ctx context.Context, podUID string, policy *portalsv1.Egre
 	}
 
 	injectResp, err := c.client.InjectSecrets(injectCtx, &portalsv1.PodSecrets{
-		PodUid:  podUID,
+		PodUid:  req.GetPodUid(),
 		Secrets: secrets,
-		Wait:    cfg.wait,
+		Wait:    wait,
 	})
 	if err != nil {
 		return fmt.Errorf("inject secrets RPC failed: %w", err)
@@ -242,7 +219,7 @@ func (c *Client) Bind(ctx context.Context, podUID string, policy *portalsv1.Egre
 	case portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED:
 		return nil
 	case portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING:
-		if !cfg.wait {
+		if !wait {
 			return nil
 		}
 		fallthrough

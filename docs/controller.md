@@ -91,13 +91,13 @@ Node agents are identified from the node name that `TokenReview` returns for a p
 
 Sandbox controllers use the Go client package ([`pkg/client`](../pkg/client), `github.com/gke-labs/service-portals/pkg/client`) to bind egress policies and inject credentials for sandbox pods.
 
-The client encapsulates TLS verification against the controller's CA certificate, per-call projected service account token rotation, synchronous pushes with `wait = true`, and acceptance verification.
+The client encapsulates TLS verification against the controller's CA certificate, per-call projected service account token rotation, policy and secret pushing (with `Wait: true` for synchronous acceptance), and acceptance verification.
 
 ### Connection & Calling Sequence
 
 1. **Construct Client**: Construct a client using `client.New` with `client.Options` containing the controller address (`ControllerAddr`), CA certificate file (`CAFile`), and projected service account token file (`TokenFile`).
-2. **Bind Policy and Secrets (`Bind`)**: Call `client.Bind` passing the pod UID, `EgressPolicy`, and companion secrets map (or `nil` if none). The client executes the complete step synchronously: pushing the policy, then pushing secrets when provided, and returning success only when the node agent accepts all configurations.
-3. **Verify Acceptance**: Only `ACCEPTANCE_STATUS_ACCEPTED` is treated as success (returning `nil`). Any pending or refused final outcome is returned as a `*client.StatusError` that exposes the acceptance status, refusal reason, and missing secret names without leaking secret values. Release and unpause the sandbox container **only** when `Bind` succeeds.
+2. **Bind Policy and Secrets (`Bind`)**: Call `client.Bind` with a `*portalsv1.BindRequest` containing `PodUid`, `Policy`, optional `Secrets`, and `Wait: true` for synchronous acceptance. The client pushes the policy, then pushes secrets when provided, and returns success only when the node agent accepts all configurations.
+3. **Verify Acceptance**: With `Wait: true`, only `ACCEPTANCE_STATUS_ACCEPTED` is treated as success (returning `nil`). Any pending or refused final outcome is returned as a `*client.StatusError` that exposes the acceptance status, refusal reason, and missing secret names without leaking secret values. Release and unpause the sandbox container **only** when `Bind` succeeds.
 
 ### Secret Naming
 

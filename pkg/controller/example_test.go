@@ -46,8 +46,9 @@ import (
 //
 // Flow:
 //  1. Construct a client from the controller address, CA certificate, and projected token file.
-//  2. Call Bind with the pod UID, egress policy, and companion secrets. Bind executes the complete
-//     sequence synchronously and returns success only when the node agent accepts all configurations.
+//  2. Call Bind with a portalsv1.BindRequest (Wait: true) carrying the pod UID, egress policy,
+//     and companion secrets. Bind executes the complete sequence synchronously and returns
+//     success only when the node agent accepts all configurations.
 //  3. Release the sandbox only when Bind succeeds.
 func BindAndReleaseSandbox(
 	ctx context.Context,
@@ -69,7 +70,12 @@ func BindAndReleaseSandbox(
 	}
 	defer c.Close()
 
-	if err := c.Bind(ctx, podUID, policy, secrets); err != nil {
+	if err := c.Bind(ctx, &portalsv1.BindRequest{
+		PodUid:  podUID,
+		Policy:  policy,
+		Secrets: secrets,
+		Wait:    true,
+	}); err != nil {
 		return err
 	}
 
