@@ -15,9 +15,9 @@
 // Package client provides a Go client for sandbox controllers to bind egress
 // policies and inject credentials for sandbox pods via the Service Portal Controller.
 //
-// The client performs the complete binding sequence in a single operation (Bind):
-// pushing the egress policy and any companion secrets synchronously, and returning
-// success only when the node agent accepts all configurations.
+// Bind pushes the egress policy and any companion secrets (synchronously by
+// default, or asynchronously with WithWait(false)), and Get queries a pod's live
+// binding state.
 //
 // PodPolicy.identity is omitted from this client API because sandbox controllers
 // do not require it. Workload identity is established through "Duck Identity"
@@ -138,21 +138,53 @@ func (c *Client) authenticatedContext(ctx context.Context) (context.Context, err
 	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token), nil
 }
 
+// BindOption configures a Bind call.
+type BindOption func(*bindOptions)
+
+type bindOptions struct {
+	wait     bool
+	revision string
+}
+
+// WithWait controls whether Bind waits for node acceptance before returning.
+// Defaults to true; when false, ACCEPTANCE_STATUS_PENDING is treated as success.
+func WithWait(wait bool) BindOption {
+	return func(o *bindOptions) {
+		o.wait = wait
+	}
+}
+
+// WithRevision sets the opaque policy revision on PodPolicy.
+func WithRevision(revision string) BindOption {
+	return func(o *bindOptions) {
+		o.revision = revision
+	}
+}
+
 // Bind binds an egress policy and any companion secrets to the pod identified by podUID.
 // It executes the complete binding sequence: pushing the policy, then pushing secrets
-// if any are provided, and returning success only when the node agent's final answer is accepted.
-// A pending answer after the policy push is expected only when secrets are about to be sent;
-// a pending or refused final answer is returned as a *StatusError.
-func (c *Client) Bind(ctx context.Context, podUID string, policy *portalsv1.EgressPolicy, secrets map[string][]byte) error {
+// if any are provided. By default (WithWait(true)), Bind waits for node acceptance and
+// returns *StatusError on a pending or refused final status. With WithWait(false),
+// ACCEPTANCE_STATUS_PENDING is treated as success while ACCEPTANCE_STATUS_REFUSED still
+// returns *StatusError.
+func (c *Client) Bind(ctx context.Context, podUID string, policy *portalsv1.EgressPolicy, secrets map[string][]byte, opts ...BindOption) error {
+	cfg := bindOptions{wait: true}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
 	bindCtx, err := c.authenticatedContext(ctx)
 	if err != nil {
 		return err
 	}
 
 	bindResp, err := c.client.Bind(bindCtx, &portalsv1.PodPolicy{
-		PodUid: podUID,
-		Policy: policy,
-		Wait:   true,
+		PodUid:   podUID,
+		Policy:   policy,
+		Wait:     cfg.wait,
+		Revision: cfg.revision,
 	})
 	if err != nil {
 		return fmt.Errorf("bind RPC failed: %w", err)
@@ -170,6 +202,9 @@ func (c *Client) Bind(ctx context.Context, podUID string, policy *portalsv1.Egre
 		}
 	case portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING:
 		if len(secrets) == 0 {
+			if !cfg.wait {
+				return nil
+			}
 			return &StatusError{
 				Operation:      "bind",
 				Status:         bindResp.GetStatus(),
@@ -194,7 +229,7 @@ func (c *Client) Bind(ctx context.Context, podUID string, policy *portalsv1.Egre
 	injectResp, err := c.client.InjectSecrets(injectCtx, &portalsv1.PodSecrets{
 		PodUid:  podUID,
 		Secrets: secrets,
-		Wait:    true,
+		Wait:    cfg.wait,
 	})
 	if err != nil {
 		return fmt.Errorf("inject secrets RPC failed: %w", err)
@@ -206,8 +241,12 @@ func (c *Client) Bind(ctx context.Context, podUID string, policy *portalsv1.Egre
 	switch injectResp.GetStatus() {
 	case portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED:
 		return nil
-	case portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_REFUSED,
-		portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING:
+	case portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING:
+		if !cfg.wait {
+			return nil
+		}
+		fallthrough
+	case portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_REFUSED:
 		return &StatusError{
 			Operation:      "inject secrets",
 			Status:         injectResp.GetStatus(),
@@ -217,4 +256,23 @@ func (c *Client) Bind(ctx context.Context, podUID string, policy *portalsv1.Egre
 	default:
 		return fmt.Errorf("unexpected inject secrets status: %v", injectResp.GetStatus())
 	}
+}
+
+// Get queries the pod's live binding state from the Service Portal Controller.
+func (c *Client) Get(ctx context.Context, podUID string) (*portalsv1.GetResponse, error) {
+	getCtx, err := c.authenticatedContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := c.client.Get(getCtx, &portalsv1.GetRequest{
+		PodUid: podUID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("get RPC failed: %w", err)
+	}
+	if resp == nil {
+		return nil, errors.New("get response is nil")
+	}
+	return resp, nil
 }

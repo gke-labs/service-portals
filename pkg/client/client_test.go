@@ -82,6 +82,12 @@ type fakeServer struct {
 	injectCount int
 	bindResp    *portalsv1.BindResponse
 	injectResp  *portalsv1.InjectSecretsResponse
+
+	lastBindReq   *portalsv1.PodPolicy
+	lastInjectReq *portalsv1.PodSecrets
+	lastGetReq    *portalsv1.GetRequest
+	getResp       *portalsv1.GetResponse
+	getErr        error
 }
 
 func (s *fakeServer) authenticate(ctx context.Context) error {
@@ -109,6 +115,7 @@ func (s *fakeServer) Bind(ctx context.Context, req *portalsv1.PodPolicy) (*porta
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.bindCount++
+	s.lastBindReq = req
 	if err := s.authenticate(ctx); err != nil {
 		return nil, err
 	}
@@ -119,10 +126,24 @@ func (s *fakeServer) InjectSecrets(ctx context.Context, req *portalsv1.PodSecret
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.injectCount++
+	s.lastInjectReq = req
 	if err := s.authenticate(ctx); err != nil {
 		return nil, err
 	}
 	return s.injectResp, nil
+}
+
+func (s *fakeServer) Get(ctx context.Context, req *portalsv1.GetRequest) (*portalsv1.GetResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastGetReq = req
+	if err := s.authenticate(ctx); err != nil {
+		return nil, err
+	}
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	return s.getResp, nil
 }
 
 func setupTestServer(t *testing.T) (*fakeServer, string, string, string) {
@@ -535,5 +556,97 @@ func TestClient_WrongCA(t *testing.T) {
 	err = c.Bind(t.Context(), "pod-1", &portalsv1.EgressPolicy{}, nil)
 	if err == nil {
 		t.Fatal("expected TLS handshake error with wrong CA, got nil")
+	}
+}
+
+func newTestClient(t *testing.T) (*fakeServer, *client.Client) {
+	t.Helper()
+	srv, addr, caFile, tokenFile := setupTestServer(t)
+	c, err := client.New(client.Options{ControllerAddr: addr, CAFile: caFile, TokenFile: tokenFile})
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return srv, c
+}
+
+func TestClient_NonBlockingBindAndRevision(t *testing.T) {
+	srv, c := newTestClient(t)
+	const podUID = "pod-async"
+	policy := &portalsv1.EgressPolicy{}
+	secrets := map[string][]byte{"tok": []byte("secret-val")}
+
+	// 1. Wait=false + Revision with secrets: Wait=false on both RPCs, Revision on PodPolicy, PENDING returns nil.
+	srv.mu.Lock()
+	srv.bindResp = &portalsv1.BindResponse{PodUid: podUID, Status: portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING}
+	srv.injectResp = &portalsv1.InjectSecretsResponse{PodUid: podUID, Status: portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING}
+	srv.mu.Unlock()
+	if err := c.Bind(t.Context(), podUID, policy, secrets, client.WithWait(false), client.WithRevision("rev-1")); err != nil {
+		t.Fatalf("non-blocking Bind with secrets: %v", err)
+	}
+	if srv.lastBindReq.GetWait() || srv.lastBindReq.GetRevision() != "rev-1" || srv.lastInjectReq.GetWait() {
+		t.Errorf("got bind(wait=%v, rev=%q) inject(wait=%v), want (false, rev-1) (false)",
+			srv.lastBindReq.GetWait(), srv.lastBindReq.GetRevision(), srv.lastInjectReq.GetWait())
+	}
+
+	// 2. Wait=false without secrets: PENDING returns nil without calling InjectSecrets.
+	srv.mu.Lock()
+	srv.injectCount = 0
+	srv.mu.Unlock()
+	if err := c.Bind(t.Context(), podUID, policy, nil, client.WithWait(false), client.WithRevision("rev-2")); err != nil {
+		t.Fatalf("non-blocking Bind without secrets: %v", err)
+	}
+	if srv.injectCount != 0 || srv.lastBindReq.GetRevision() != "rev-2" {
+		t.Errorf("injectCount=%d rev=%q, want 0 and rev-2", srv.injectCount, srv.lastBindReq.GetRevision())
+	}
+
+	// 3. Wait=false REFUSED on Bind or InjectSecrets still returns *StatusError.
+	var statusErr *client.StatusError
+	srv.mu.Lock()
+	srv.bindResp = &portalsv1.BindResponse{PodUid: podUID, Status: portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_REFUSED, RefusalReason: "denied"}
+	srv.mu.Unlock()
+	if err := c.Bind(t.Context(), podUID, policy, secrets, client.WithWait(false)); !errors.As(err, &statusErr) || statusErr.Operation != "bind" || statusErr.Status != portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_REFUSED {
+		t.Fatalf("expected bind REFUSED *StatusError, got: %v", err)
+	}
+	srv.mu.Lock()
+	srv.bindResp = &portalsv1.BindResponse{PodUid: podUID, Status: portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING}
+	srv.injectResp = &portalsv1.InjectSecretsResponse{PodUid: podUID, Status: portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_REFUSED, RefusalReason: "bad secret"}
+	srv.mu.Unlock()
+	if err := c.Bind(t.Context(), podUID, policy, secrets, client.WithWait(false)); !errors.As(err, &statusErr) || statusErr.Operation != "inject secrets" || statusErr.Status != portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_REFUSED {
+		t.Fatalf("expected inject secrets REFUSED *StatusError, got: %v", err)
+	}
+}
+
+func TestClient_Get(t *testing.T) {
+	srv, c := newTestClient(t)
+	const podUID = "pod-get"
+	srv.mu.Lock()
+	srv.getResp = &portalsv1.GetResponse{
+		PodUid:         podUID,
+		Revision:       "rev-3",
+		Status:         portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING,
+		MissingSecrets: []string{"api-key"},
+		SandboxPresent: true,
+	}
+	srv.mu.Unlock()
+
+	resp, err := c.Get(t.Context(), podUID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if srv.lastToken != "Bearer initial-token" || srv.lastGetReq.GetPodUid() != podUID {
+		t.Errorf("Get auth=%q podUID=%q, want 'Bearer initial-token' and %q", srv.lastToken, srv.lastGetReq.GetPodUid(), podUID)
+	}
+	if resp.GetRevision() != "rev-3" || resp.GetStatus() != portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING || !slices.Equal(resp.GetMissingSecrets(), []string{"api-key"}) || !resp.GetSandboxPresent() {
+		t.Errorf("unexpected GetResponse: %+v", resp)
+	}
+
+	for _, code := range []codes.Code{codes.NotFound, codes.Unavailable, codes.DeadlineExceeded} {
+		srv.mu.Lock()
+		srv.getErr = status.Error(code, "boom")
+		srv.mu.Unlock()
+		if _, err := c.Get(t.Context(), podUID); status.Code(err) != code {
+			t.Errorf("Get error code = %v, want %v (err: %v)", status.Code(err), code, err)
+		}
 	}
 }
