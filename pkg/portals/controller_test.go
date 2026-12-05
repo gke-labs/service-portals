@@ -311,7 +311,7 @@ func TestControllerClient_LifecycleAndAcceptance(t *testing.T) {
 		Action: &portalsv1.ControllerPush_Secrets{
 			Secrets: &portalsv1.PodSecrets{
 				PodUid:  "pod-1",
-				Secrets: map[string][]byte{"token-1": []byte("sec-1")},
+				Secrets: map[string]*portalsv1.Secret{"token-1": {Value: []byte("sec-1")}},
 			},
 		},
 	}
@@ -333,7 +333,7 @@ func TestControllerClient_LifecycleAndAcceptance(t *testing.T) {
 		Action: &portalsv1.ControllerPush_Secrets{
 			Secrets: &portalsv1.PodSecrets{
 				PodUid:  "pod-1",
-				Secrets: map[string][]byte{"token-1": []byte("sec-1"), "token-2": []byte("sec-2")},
+				Secrets: map[string]*portalsv1.Secret{"token-1": {Value: []byte("sec-1")}, "token-2": {Value: []byte("sec-2")}},
 			},
 		},
 	}
@@ -458,7 +458,7 @@ func TestControllerClient_LifecycleAndAcceptance(t *testing.T) {
 	}
 
 	sendPush(&portalsv1.ControllerPush{PushId: "push-6b", Action: &portalsv1.ControllerPush_Secrets{
-		Secrets: &portalsv1.PodSecrets{PodUid: "pod-prebound", Secrets: map[string][]byte{"token-1": []byte("pre-1"), "token-2": []byte("pre-2")}},
+		Secrets: &portalsv1.PodSecrets{PodUid: "pod-prebound", Secrets: map[string]*portalsv1.Secret{"token-1": {Value: []byte("pre-1")}, "token-2": {Value: []byte("pre-2")}}},
 	}}, portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_ACCEPTED)
 
 	pm.AddOrUpdatePod(&PodInfo{UID: "pod-prebound", Namespace: "ns-a", Name: "sbx-1", IPs: []string{"10.0.0.4"}})

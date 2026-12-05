@@ -2331,8 +2331,8 @@ spec:
 
 		secretsReq := &portalsv1.PodSecrets{
 			PodUid: controllerPodUID,
-			Secrets: map[string][]byte{
-				"backend-token": []byte(controllerSecret),
+			Secrets: map[string]*portalsv1.Secret{
+				"backend-token": {Value: []byte(controllerSecret)},
 			},
 			Wait: true,
 		}

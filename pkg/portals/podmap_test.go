@@ -311,7 +311,7 @@ func TestPodMap_BindingStoreIntegration(t *testing.T) {
 	if _, err := store.Bind(ctx, &portalsv1.PodPolicy{PodUid: "pod-prebound", Policy: validPolicy}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.InjectSecrets(ctx, &portalsv1.PodSecrets{PodUid: "pod-prebound", Secrets: map[string][]byte{"tok": []byte("val")}}); err != nil {
+	if _, err := store.InjectSecrets(ctx, &portalsv1.PodSecrets{PodUid: "pod-prebound", Secrets: map[string]*portalsv1.Secret{"tok": {Value: []byte("val")}}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -350,7 +350,7 @@ func TestPodMap_PreboundGC(t *testing.T) {
 		if _, err := store.Bind(t.Context(), &portalsv1.PodPolicy{PodUid: uid, Policy: pol}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.InjectSecrets(t.Context(), &portalsv1.PodSecrets{PodUid: uid, Secrets: map[string][]byte{"tok": []byte(sec)}}); err != nil {
+		if _, err := store.InjectSecrets(t.Context(), &portalsv1.PodSecrets{PodUid: uid, Secrets: map[string]*portalsv1.Secret{"tok": {Value: []byte(sec)}}}); err != nil {
 			t.Fatal(err)
 		}
 	}
