@@ -41,6 +41,8 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func generateTestCertificate(t *testing.T, ip net.IP) (certPEM, keyPEM []byte) {
@@ -241,12 +243,21 @@ func TestClient_Accepted(t *testing.T) {
 	}
 	srv.mu.Unlock()
 
-	secrets := map[string][]byte{"github-token": []byte("ephemeral-token")}
+	meta := &portalsv1.SecretMetadata{
+		ExpiresAt:   timestamppb.New(time.Date(2026, 12, 5, 20, 0, 0, 0, time.UTC)),
+		Annotations: map[string]string{"source": "oauth2"},
+	}
+	secrets := map[string]*portalsv1.Secret{
+		"github-token": {Value: []byte("ephemeral-token"), Metadata: meta},
+	}
 	if err := c.Bind(t.Context(), &portalsv1.BindRequest{PodUid: podUID, Policy: policy, Secrets: secrets, Wait: true}); err != nil {
 		t.Fatalf("expected nil error on accepted bind with secrets, got: %v", err)
 	}
 	if !srv.lastInjectReq.GetWait() {
 		t.Errorf("expected Wait=true on PodSecrets")
+	}
+	if got := srv.lastInjectReq.GetSecrets()["github-token"].GetMetadata(); !proto.Equal(got, meta) {
+		t.Errorf("InjectSecrets metadata = %v, want %v", got, meta)
 	}
 }
 
@@ -313,7 +324,7 @@ func TestClient_PendingWithMissingSecrets(t *testing.T) {
 	srv.mu.Unlock()
 
 	const secretValue = "super-secret-value-do-not-leak"
-	secrets := map[string][]byte{"secret-a": []byte(secretValue)}
+	secrets := map[string]*portalsv1.Secret{"secret-a": {Value: []byte(secretValue)}}
 	err = c.Bind(t.Context(), &portalsv1.BindRequest{PodUid: podUID, Policy: policy, Secrets: secrets, Wait: true})
 	if err == nil {
 		t.Fatal("expected error on pending inject secrets, got nil")
@@ -351,7 +362,7 @@ func TestClient_Refused(t *testing.T) {
 
 	const podUID = "pod-refused"
 	policy := &portalsv1.EgressPolicy{}
-	secrets := map[string][]byte{"tok": []byte("confidential-secret-payload")}
+	secrets := map[string]*portalsv1.Secret{"tok": {Value: []byte("confidential-secret-payload")}}
 
 	// Case A: Policy push refused by node agent.
 	// InjectSecrets must not be called when policy is refused.
@@ -404,7 +415,7 @@ func TestClient_Refused(t *testing.T) {
 	srv.mu.Unlock()
 
 	const secretValue = "confidential-secret-payload"
-	err = c.Bind(t.Context(), &portalsv1.BindRequest{PodUid: podUID, Policy: policy, Secrets: map[string][]byte{"tok": []byte(secretValue)}, Wait: true})
+	err = c.Bind(t.Context(), &portalsv1.BindRequest{PodUid: podUID, Policy: policy, Secrets: map[string]*portalsv1.Secret{"tok": {Value: []byte(secretValue)}}, Wait: true})
 	if err == nil {
 		t.Fatal("expected error on refused inject secrets, got nil")
 	}
@@ -580,7 +591,7 @@ func TestClient_NonBlockingBindAndRevision(t *testing.T) {
 	srv, c := newTestClient(t)
 	const podUID = "pod-async"
 	policy := &portalsv1.EgressPolicy{}
-	secrets := map[string][]byte{"tok": []byte("secret-val")}
+	secrets := map[string]*portalsv1.Secret{"tok": {Value: []byte("secret-val")}}
 
 	if err := c.Bind(t.Context(), nil); err == nil {
 		t.Fatal("expected error for nil BindRequest, got nil")
@@ -630,6 +641,10 @@ func TestClient_NonBlockingBindAndRevision(t *testing.T) {
 func TestClient_Get(t *testing.T) {
 	srv, c := newTestClient(t)
 	const podUID = "pod-get"
+	wantMeta := &portalsv1.SecretMetadata{
+		ExpiresAt:   timestamppb.New(time.Date(2026, 12, 5, 21, 0, 0, 0, time.UTC)),
+		Annotations: map[string]string{"provider": "gcp"},
+	}
 	srv.mu.Lock()
 	srv.getResp = &portalsv1.GetResponse{
 		PodUid:         podUID,
@@ -637,6 +652,7 @@ func TestClient_Get(t *testing.T) {
 		Status:         portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING,
 		MissingSecrets: []string{"api-key"},
 		SandboxPresent: true,
+		SecretMetadata: map[string]*portalsv1.SecretMetadata{"oauth": wantMeta},
 	}
 	srv.mu.Unlock()
 
@@ -649,6 +665,9 @@ func TestClient_Get(t *testing.T) {
 	}
 	if resp.GetRevision() != "rev-3" || resp.GetStatus() != portalsv1.AcceptanceStatus_ACCEPTANCE_STATUS_PENDING || !slices.Equal(resp.GetMissingSecrets(), []string{"api-key"}) || !resp.GetSandboxPresent() {
 		t.Errorf("unexpected GetResponse: %+v", resp)
+	}
+	if got := resp.GetSecretMetadata()["oauth"]; !proto.Equal(got, wantMeta) {
+		t.Errorf("GetResponse.SecretMetadata[oauth] = %v, want %v", got, wantMeta)
 	}
 
 	for _, code := range []codes.Code{codes.NotFound, codes.Unavailable, codes.DeadlineExceeded} {

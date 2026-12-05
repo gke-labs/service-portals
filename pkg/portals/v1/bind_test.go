@@ -18,17 +18,61 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestSecret_FmtRedaction(t *testing.T) {
+	const secretToken = "ghp_secret_value_12345"
+	sec := &Secret{
+		Value: []byte(secretToken),
+		Metadata: &SecretMetadata{
+			ExpiresAt:   timestamppb.New(time.Date(2026, 12, 5, 15, 0, 0, 0, time.UTC)),
+			Annotations: map[string]string{"source": "oauth2"},
+		},
+	}
+
+	fd := sec.ProtoReflect().Descriptor().Fields().ByName("value")
+	if fd == nil {
+		t.Fatal("value field not found in Secret descriptor")
+	}
+	if opts, ok := fd.Options().(*descriptorpb.FieldOptions); !ok || !opts.GetDebugRedact() {
+		t.Errorf("expected value field to have debug_redact = true, got %v", opts.GetDebugRedact())
+	}
+
+	for _, text := range []string{
+		fmt.Sprint(sec),
+		fmt.Sprintf("%v", sec),
+		fmt.Sprintf("%+v", sec),
+		fmt.Sprintf("%#v", sec),
+		fmt.Sprintf("%s", sec),
+		fmt.Sprintf("%q", sec),
+	} {
+		if strings.Contains(text, secretToken) {
+			t.Errorf("fmt output of Secret (%q) leaked secret token", text)
+		}
+		if !strings.Contains(text, "[REDACTED]") {
+			t.Errorf("fmt output of Secret (%q) expected [REDACTED]", text)
+		}
+	}
+	if got := fmt.Sprint((*Secret)(nil)); got != "<nil>" {
+		t.Errorf("fmt.Sprint(nil *Secret) = %q, want <nil>", got)
+	}
+}
 
 func TestPodSecrets_FmtRedaction(t *testing.T) {
 	const secretToken = "ghp_super_secret_token_12345"
 	secrets := &PodSecrets{
 		PodUid: "pod-1234",
-		Secrets: map[string][]byte{
-			"github-token": []byte(secretToken),
+		Secrets: map[string]*Secret{
+			"github-token": {
+				Value:    []byte(secretToken),
+				Metadata: &SecretMetadata{Annotations: map[string]string{"env": "prod"}},
+			},
+			"nil-entry": nil,
 		},
 	}
 
@@ -47,6 +91,7 @@ func TestPodSecrets_FmtRedaction(t *testing.T) {
 		fmt.Sprint(secrets),
 		fmt.Sprintf("%v", secrets),
 		fmt.Sprintf("%+v", secrets),
+		fmt.Sprintf("%#v", secrets),
 		fmt.Sprintf("%s", secrets),
 	} {
 		if strings.Contains(text, secretToken) {
@@ -65,8 +110,8 @@ func TestControllerPush_FmtRedaction(t *testing.T) {
 		Action: &ControllerPush_Secrets{
 			Secrets: &PodSecrets{
 				PodUid: "pod-5678",
-				Secrets: map[string][]byte{
-					"anthropic-key": []byte(secretToken),
+				Secrets: map[string]*Secret{
+					"anthropic-key": {Value: []byte(secretToken)},
 				},
 			},
 		},
@@ -126,8 +171,11 @@ func TestStoredBinding_FmtRedaction(t *testing.T) {
 	stored := &StoredBinding{
 		PodUid:   "pod-stored-1",
 		Identity: "user@example.com",
-		Secrets: map[string][]byte{
-			"gh-token": []byte(secretToken),
+		Secrets: map[string]*Secret{
+			"gh-token": {
+				Value:    []byte(secretToken),
+				Metadata: &SecretMetadata{Annotations: map[string]string{"k": "v"}},
+			},
 		},
 		Bound:    true,
 		Revision: "rev-42",
@@ -148,6 +196,7 @@ func TestStoredBinding_FmtRedaction(t *testing.T) {
 		fmt.Sprint(stored),
 		fmt.Sprintf("%v", stored),
 		fmt.Sprintf("%+v", stored),
+		fmt.Sprintf("%#v", stored),
 		fmt.Sprintf("%s", stored),
 	} {
 		if strings.Contains(text, secretToken) {
@@ -161,7 +210,12 @@ func TestStoredBinding_FmtRedaction(t *testing.T) {
 
 func TestBindRequest_FmtRedaction(t *testing.T) {
 	const secretToken = "ghp_bind_request_secret_token_77777"
-	req := &BindRequest{PodUid: "pod-bind-1", Secrets: map[string][]byte{"gh-token": []byte(secretToken)}, Wait: true, Revision: "rev-7"}
+	req := &BindRequest{
+		PodUid:   "pod-bind-1",
+		Secrets:  map[string]*Secret{"gh-token": {Value: []byte(secretToken)}},
+		Wait:     true,
+		Revision: "rev-7",
+	}
 	fd := req.ProtoReflect().Descriptor().Fields().ByName("secrets")
 	if fd == nil {
 		t.Fatal("secrets field not found in BindRequest descriptor")
@@ -169,7 +223,7 @@ func TestBindRequest_FmtRedaction(t *testing.T) {
 	if opts, ok := fd.Options().(*descriptorpb.FieldOptions); !ok || !opts.GetDebugRedact() {
 		t.Errorf("expected secrets field to have debug_redact = true, got %v", opts.GetDebugRedact())
 	}
-	for _, text := range []string{fmt.Sprint(req), fmt.Sprintf("%v", req), fmt.Sprintf("%+v", req), fmt.Sprintf("%s", req)} {
+	for _, text := range []string{fmt.Sprint(req), fmt.Sprintf("%v", req), fmt.Sprintf("%+v", req), fmt.Sprintf("%#v", req), fmt.Sprintf("%s", req)} {
 		if strings.Contains(text, secretToken) || !strings.Contains(text, "[REDACTED]") || !strings.Contains(text, "rev-7") {
 			t.Errorf("fmt output of BindRequest (%q) must redact secret and include rev-7", text)
 		}
@@ -285,8 +339,14 @@ func TestMessages_RoundTrip(t *testing.T) {
 				Action: &ControllerPush_Secrets{
 					Secrets: &PodSecrets{
 						PodUid: "pod-1",
-						Secrets: map[string][]byte{
-							"token": []byte("test-token-bytes"),
+						Secrets: map[string]*Secret{
+							"token": {
+								Value: []byte("test-token-bytes"),
+								Metadata: &SecretMetadata{
+									ExpiresAt:   timestamppb.New(time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)),
+									Annotations: map[string]string{"issuer": "gcp"},
+								},
+							},
 						},
 						Wait: true,
 					},
@@ -333,8 +393,8 @@ func TestMessages_RoundTrip(t *testing.T) {
 			name: "PodSecrets_Wait",
 			msg: &PodSecrets{
 				PodUid: "pod-client-2",
-				Secrets: map[string][]byte{
-					"key": []byte("value"),
+				Secrets: map[string]*Secret{
+					"key": {Value: []byte("value")},
 				},
 				Wait: true,
 			},
@@ -385,6 +445,12 @@ func TestMessages_RoundTrip(t *testing.T) {
 				Bound:         true,
 				Status:        AcceptanceStatus_ACCEPTANCE_STATUS_REFUSED,
 				RefusalReason: "node rejected binding",
+				SecretMetadata: map[string]*SecretMetadata{
+					"oauth": {
+						ExpiresAt:   timestamppb.New(time.Date(2026, 12, 5, 17, 0, 0, 0, time.UTC)),
+						Annotations: map[string]string{"scope": "read"},
+					},
+				},
 			},
 		},
 		{
@@ -401,8 +467,14 @@ func TestMessages_RoundTrip(t *testing.T) {
 						},
 					},
 				},
-				Secrets: map[string][]byte{
-					"key": []byte("val"),
+				Secrets: map[string]*Secret{
+					"key": {
+						Value: []byte("val"),
+						Metadata: &SecretMetadata{
+							ExpiresAt:   timestamppb.New(time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)),
+							Annotations: map[string]string{"kind": "token"},
+						},
+					},
 				},
 				Bound: true,
 			},

@@ -563,7 +563,7 @@ func TestPendingSecrets_GoneAfterAnswerAndTimeout(t *testing.T) {
 		Action: &portalsv1.ControllerPush_Secrets{
 			Secrets: &portalsv1.PodSecrets{
 				PodUid:  "pod-sec-answer",
-				Secrets: map[string][]byte{"tok": secretToken1},
+				Secrets: map[string]*portalsv1.Secret{"tok": {Value: secretToken1}},
 			},
 		},
 	}
@@ -614,7 +614,7 @@ func TestPendingSecrets_GoneAfterAnswerAndTimeout(t *testing.T) {
 		Action: &portalsv1.ControllerPush_Secrets{
 			Secrets: &portalsv1.PodSecrets{
 				PodUid:  "pod-sec-unscheduled",
-				Secrets: map[string][]byte{"tok": secretToken2},
+				Secrets: map[string]*portalsv1.Secret{"tok": {Value: secretToken2}},
 			},
 		},
 	}
@@ -794,7 +794,7 @@ func TestPush_MultiplePushesArriveInOrder(t *testing.T) {
 	p2 := &portalsv1.ControllerPush{
 		PushId: "order-2-secrets",
 		Action: &portalsv1.ControllerPush_Secrets{
-			Secrets: &portalsv1.PodSecrets{PodUid: "pod-order", Secrets: map[string][]byte{"k": []byte("v")}},
+			Secrets: &portalsv1.PodSecrets{PodUid: "pod-order", Secrets: map[string]*portalsv1.Secret{"k": {Value: []byte("v")}}},
 		},
 	}
 	p3 := &portalsv1.ControllerPush{
@@ -1101,7 +1101,7 @@ func TestPush_DeliveredBeforePodDeclaration(t *testing.T) {
 
 	// Queue secrets before scheduling, then schedule + PodChanged without any declaration.
 	if _, err := s.Push(t.Context(), &portalsv1.ControllerPush{PushId: "pre-secrets", Action: &portalsv1.ControllerPush_Secrets{
-		Secrets: &portalsv1.PodSecrets{PodUid: "pod-pre", Secrets: map[string][]byte{"k": []byte("v")}},
+		Secrets: &portalsv1.PodSecrets{PodUid: "pod-pre", Secrets: map[string]*portalsv1.Secret{"k": {Value: []byte("v")}}},
 	}}, false); err != nil {
 		t.Fatalf("secrets Push failed: %v", err)
 	}
@@ -1145,7 +1145,7 @@ func TestPush_QueuedDeliveredOnStreamConnect(t *testing.T) {
 	s, client := startTestServer(t, lookup, time.Minute)
 	for _, p := range []*portalsv1.ControllerPush{
 		{PushId: "q-1", Action: &portalsv1.ControllerPush_Policy{Policy: &portalsv1.PodPolicy{PodUid: "pod-queued", Identity: "user"}}},
-		{PushId: "q-2", Action: &portalsv1.ControllerPush_Secrets{Secrets: &portalsv1.PodSecrets{PodUid: "pod-queued", Secrets: map[string][]byte{"k": []byte("v")}}}},
+		{PushId: "q-2", Action: &portalsv1.ControllerPush_Secrets{Secrets: &portalsv1.PodSecrets{PodUid: "pod-queued", Secrets: map[string]*portalsv1.Secret{"k": {Value: []byte("v")}}}}},
 	} {
 		if _, err := s.Push(t.Context(), p, false); err != nil {
 			t.Fatalf("Push %s failed: %v", p.GetPushId(), err)

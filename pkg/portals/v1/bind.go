@@ -19,9 +19,47 @@ import (
 	"io"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 )
+
+// Format implements fmt.Formatter so secret token bytes are redacted when
+// formatted with fmt verbs (e.g. %v, %+v, %s).
+//
+// Note: protobuf-go does not honour debug_redact in String() or prototext, so
+// Secret must never be logged or passed to a logger as a value; Format only
+// covers fmt verbs.
+func (x *Secret) Format(f fmt.State, c rune) {
+	var b strings.Builder
+	if x == nil {
+		b.WriteString("<nil>")
+	} else {
+		b.WriteString("value:[REDACTED]")
+		if meta := x.GetMetadata(); meta != nil {
+			fmt.Fprintf(&b, " metadata:<%v>", meta)
+		}
+	}
+	if _, err := io.WriteString(f, b.String()); err != nil {
+		return
+	}
+}
+
+func formatSecrets(b *strings.Builder, secrets map[string]*Secret) {
+	if len(secrets) == 0 {
+		return
+	}
+	b.WriteString(" secrets:{")
+	for i, k := range slices.Sorted(maps.Keys(secrets)) {
+		if i > 0 {
+			b.WriteString(" ")
+		}
+		if v := secrets[k]; v == nil {
+			fmt.Fprintf(b, "%s:<nil>", k)
+		} else {
+			fmt.Fprintf(b, "%s:<%v>", k, v)
+		}
+	}
+	b.WriteString("}")
+}
 
 // Format implements fmt.Formatter so secret token bytes are redacted when
 // formatted with fmt verbs (e.g. %v, %+v, %s).
@@ -35,21 +73,7 @@ func (x *PodSecrets) Format(f fmt.State, c rune) {
 		b.WriteString("<nil>")
 	} else {
 		fmt.Fprintf(&b, "pod_uid:%q", x.GetPodUid())
-		if len(x.GetSecrets()) > 0 {
-			keys := make([]string, 0, len(x.GetSecrets()))
-			for k := range x.GetSecrets() {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			b.WriteString(" secrets:{")
-			for i, k := range keys {
-				if i > 0 {
-					b.WriteString(" ")
-				}
-				fmt.Fprintf(&b, "%s:[REDACTED]", k)
-			}
-			b.WriteString("}")
-		}
+		formatSecrets(&b, x.GetSecrets())
 	}
 	if _, err := io.WriteString(f, b.String()); err != nil {
 		return
@@ -109,21 +133,7 @@ func (x *StoredBinding) Format(f fmt.State, c rune) {
 		b.WriteString("<nil>")
 	} else {
 		fmt.Fprintf(&b, "pod_uid:%q identity:%q policy:<%v> bound:%v revision:%q", x.GetPodUid(), x.GetIdentity(), x.GetPolicy(), x.GetBound(), x.GetRevision())
-		if len(x.GetSecrets()) > 0 {
-			keys := make([]string, 0, len(x.GetSecrets()))
-			for k := range x.GetSecrets() {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			b.WriteString(" secrets:{")
-			for i, k := range keys {
-				if i > 0 {
-					b.WriteString(" ")
-				}
-				fmt.Fprintf(&b, "%s:[REDACTED]", k)
-			}
-			b.WriteString("}")
-		}
+		formatSecrets(&b, x.GetSecrets())
 	}
 	if _, err := io.WriteString(f, b.String()); err != nil {
 		return
@@ -138,16 +148,7 @@ func (x *BindRequest) Format(f fmt.State, c rune) {
 		b.WriteString("<nil>")
 	} else {
 		fmt.Fprintf(&b, "pod_uid:%q policy:<%v> wait:%v revision:%q", x.GetPodUid(), x.GetPolicy(), x.GetWait(), x.GetRevision())
-		if len(x.GetSecrets()) > 0 {
-			b.WriteString(" secrets:{")
-			for i, k := range slices.Sorted(maps.Keys(x.GetSecrets())) {
-				if i > 0 {
-					b.WriteString(" ")
-				}
-				fmt.Fprintf(&b, "%s:[REDACTED]", k)
-			}
-			b.WriteString("}")
-		}
+		formatSecrets(&b, x.GetSecrets())
 	}
 	if _, err := io.WriteString(f, b.String()); err != nil {
 		return

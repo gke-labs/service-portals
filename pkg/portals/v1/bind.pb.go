@@ -23,6 +23,7 @@ package portalsv1
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -181,7 +182,120 @@ func (x *PodPolicy) GetRevision() string {
 	return ""
 }
 
-// PodSecrets defines named secret token bytes for a sandbox pod, keyed by pod UID.
+// SecretMetadata holds optional non-sensitive metadata associated with a secret.
+type SecretMetadata struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Optional expiration time of the secret (e.g. for short-lived OAuth2 tokens).
+	ExpiresAt *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
+	// Optional opaque client-defined key-value annotations.
+	Annotations   map[string]string `protobuf:"bytes,2,rep,name=annotations,proto3" json:"annotations,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SecretMetadata) Reset() {
+	*x = SecretMetadata{}
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SecretMetadata) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SecretMetadata) ProtoMessage() {}
+
+func (x *SecretMetadata) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SecretMetadata.ProtoReflect.Descriptor instead.
+func (*SecretMetadata) Descriptor() ([]byte, []int) {
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *SecretMetadata) GetExpiresAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpiresAt
+	}
+	return nil
+}
+
+func (x *SecretMetadata) GetAnnotations() map[string]string {
+	if x != nil {
+		return x.Annotations
+	}
+	return nil
+}
+
+// Secret holds raw secret bytes together with optional non-sensitive metadata.
+// Note: protobuf-go does not honour debug_redact in String() or prototext, so
+// this message must never be logged or passed to a logger as a value; Format
+// only covers fmt verbs.
+type Secret struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Raw secret bytes.
+	Value []byte `protobuf:"bytes,1,opt,name=value,proto3" json:"value,omitempty"`
+	// Optional non-sensitive metadata associated with this secret.
+	Metadata      *SecretMetadata `protobuf:"bytes,2,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Secret) Reset() {
+	*x = Secret{}
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Secret) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Secret) ProtoMessage() {}
+
+func (x *Secret) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Secret.ProtoReflect.Descriptor instead.
+func (*Secret) Descriptor() ([]byte, []int) {
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *Secret) GetValue() []byte {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
+func (x *Secret) GetMetadata() *SecretMetadata {
+	if x != nil {
+		return x.Metadata
+	}
+	return nil
+}
+
+// PodSecrets defines named secrets for a sandbox pod, keyed by pod UID.
 // Supplying secrets replaces the pod's whole set of secrets rather than merging.
 // Note: protobuf-go does not honour debug_redact in String() or prototext, so this
 // message must never be logged or passed to a logger as a value; Format only
@@ -191,9 +305,9 @@ type PodSecrets struct {
 	// Pod UID identifying the target sandbox pod.
 	// Set by the client.
 	PodUid string `protobuf:"bytes,1,opt,name=pod_uid,json=podUid,proto3" json:"pod_uid,omitempty"`
-	// Map of secret name to raw secret bytes.
+	// Map of secret name to secret value and optional metadata.
 	// Set by the client.
-	Secrets map[string][]byte `protobuf:"bytes,2,rep,name=secrets,proto3" json:"secrets,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Secrets map[string]*Secret `protobuf:"bytes,2,rep,name=secrets,proto3" json:"secrets,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// If true, the call waits until the node has accepted the secrets and pod policy,
 	// or until the wait times out or is refused.
 	// Set by the client.
@@ -204,7 +318,7 @@ type PodSecrets struct {
 
 func (x *PodSecrets) Reset() {
 	*x = PodSecrets{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[1]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -216,7 +330,7 @@ func (x *PodSecrets) String() string {
 func (*PodSecrets) ProtoMessage() {}
 
 func (x *PodSecrets) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[1]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -229,7 +343,7 @@ func (x *PodSecrets) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PodSecrets.ProtoReflect.Descriptor instead.
 func (*PodSecrets) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{1}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *PodSecrets) GetPodUid() string {
@@ -239,7 +353,7 @@ func (x *PodSecrets) GetPodUid() string {
 	return ""
 }
 
-func (x *PodSecrets) GetSecrets() map[string][]byte {
+func (x *PodSecrets) GetSecrets() map[string]*Secret {
 	if x != nil {
 		return x.Secrets
 	}
@@ -263,8 +377,8 @@ type BindRequest struct {
 	PodUid string `protobuf:"bytes,1,opt,name=pod_uid,json=podUid,proto3" json:"pod_uid,omitempty"`
 	// Egress policy defining permitted outbound network destinations and credential swaps.
 	Policy *EgressPolicy `protobuf:"bytes,2,opt,name=policy,proto3" json:"policy,omitempty"`
-	// Map of secret name to raw secret bytes.
-	Secrets map[string][]byte `protobuf:"bytes,3,rep,name=secrets,proto3" json:"secrets,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Map of secret name to secret value and optional metadata.
+	Secrets map[string]*Secret `protobuf:"bytes,3,rep,name=secrets,proto3" json:"secrets,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// If true, wait until the node accepts the policy and all referenced secrets.
 	Wait bool `protobuf:"varint,4,opt,name=wait,proto3" json:"wait,omitempty"`
 	// Opaque client-set policy revision string.
@@ -275,7 +389,7 @@ type BindRequest struct {
 
 func (x *BindRequest) Reset() {
 	*x = BindRequest{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[2]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -287,7 +401,7 @@ func (x *BindRequest) String() string {
 func (*BindRequest) ProtoMessage() {}
 
 func (x *BindRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[2]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -300,7 +414,7 @@ func (x *BindRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BindRequest.ProtoReflect.Descriptor instead.
 func (*BindRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{2}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *BindRequest) GetPodUid() string {
@@ -317,7 +431,7 @@ func (x *BindRequest) GetPolicy() *EgressPolicy {
 	return nil
 }
 
-func (x *BindRequest) GetSecrets() map[string][]byte {
+func (x *BindRequest) GetSecrets() map[string]*Secret {
 	if x != nil {
 		return x.Secrets
 	}
@@ -362,7 +476,7 @@ type BindResponse struct {
 
 func (x *BindResponse) Reset() {
 	*x = BindResponse{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[3]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -374,7 +488,7 @@ func (x *BindResponse) String() string {
 func (*BindResponse) ProtoMessage() {}
 
 func (x *BindResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[3]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -387,7 +501,7 @@ func (x *BindResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BindResponse.ProtoReflect.Descriptor instead.
 func (*BindResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{3}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *BindResponse) GetPodUid() string {
@@ -446,7 +560,7 @@ type InjectSecretsResponse struct {
 
 func (x *InjectSecretsResponse) Reset() {
 	*x = InjectSecretsResponse{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[4]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -458,7 +572,7 @@ func (x *InjectSecretsResponse) String() string {
 func (*InjectSecretsResponse) ProtoMessage() {}
 
 func (x *InjectSecretsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[4]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -471,7 +585,7 @@ func (x *InjectSecretsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InjectSecretsResponse.ProtoReflect.Descriptor instead.
 func (*InjectSecretsResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{4}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *InjectSecretsResponse) GetPodUid() string {
@@ -518,7 +632,7 @@ type UnbindRequest struct {
 
 func (x *UnbindRequest) Reset() {
 	*x = UnbindRequest{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[5]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -530,7 +644,7 @@ func (x *UnbindRequest) String() string {
 func (*UnbindRequest) ProtoMessage() {}
 
 func (x *UnbindRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[5]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -543,7 +657,7 @@ func (x *UnbindRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnbindRequest.ProtoReflect.Descriptor instead.
 func (*UnbindRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{5}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *UnbindRequest) GetPodUid() string {
@@ -581,7 +695,7 @@ type UnbindResponse struct {
 
 func (x *UnbindResponse) Reset() {
 	*x = UnbindResponse{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[6]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -593,7 +707,7 @@ func (x *UnbindResponse) String() string {
 func (*UnbindResponse) ProtoMessage() {}
 
 func (x *UnbindResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[6]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -606,7 +720,7 @@ func (x *UnbindResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnbindResponse.ProtoReflect.Descriptor instead.
 func (*UnbindResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{6}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *UnbindResponse) GetPodUid() string {
@@ -649,7 +763,7 @@ type GetRequest struct {
 
 func (x *GetRequest) Reset() {
 	*x = GetRequest{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[7]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -661,7 +775,7 @@ func (x *GetRequest) String() string {
 func (*GetRequest) ProtoMessage() {}
 
 func (x *GetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[7]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -674,7 +788,7 @@ func (x *GetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRequest.ProtoReflect.Descriptor instead.
 func (*GetRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{7}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *GetRequest) GetPodUid() string {
@@ -719,14 +833,17 @@ type GetResponse struct {
 	// Indicates whether the pod sandbox is currently present on the node.
 	SandboxPresent bool `protobuf:"varint,11,opt,name=sandbox_present,json=sandboxPresent,proto3" json:"sandbox_present,omitempty"`
 	// Opaque client-set policy revision string of the bound policy.
-	Revision      string `protobuf:"bytes,12,opt,name=revision,proto3" json:"revision,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Revision string `protobuf:"bytes,12,opt,name=revision,proto3" json:"revision,omitempty"`
+	// Non-sensitive metadata for each secret currently stored for the pod, keyed by secret name.
+	// Secret bytes are never returned.
+	SecretMetadata map[string]*SecretMetadata `protobuf:"bytes,13,rep,name=secret_metadata,json=secretMetadata,proto3" json:"secret_metadata,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *GetResponse) Reset() {
 	*x = GetResponse{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[8]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -738,7 +855,7 @@ func (x *GetResponse) String() string {
 func (*GetResponse) ProtoMessage() {}
 
 func (x *GetResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[8]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -751,7 +868,7 @@ func (x *GetResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetResponse.ProtoReflect.Descriptor instead.
 func (*GetResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{8}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *GetResponse) GetPodUid() string {
@@ -838,6 +955,13 @@ func (x *GetResponse) GetRevision() string {
 	return ""
 }
 
+func (x *GetResponse) GetSecretMetadata() map[string]*SecretMetadata {
+	if x != nil {
+		return x.SecretMetadata
+	}
+	return nil
+}
+
 // NodeMessage is sent by a node agent to the controller over the node stream.
 type NodeMessage struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -857,7 +981,7 @@ type NodeMessage struct {
 
 func (x *NodeMessage) Reset() {
 	*x = NodeMessage{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[9]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -869,7 +993,7 @@ func (x *NodeMessage) String() string {
 func (*NodeMessage) ProtoMessage() {}
 
 func (x *NodeMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[9]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -882,7 +1006,7 @@ func (x *NodeMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeMessage.ProtoReflect.Descriptor instead.
 func (*NodeMessage) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{9}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *NodeMessage) GetPayload() isNodeMessage_Payload {
@@ -977,7 +1101,7 @@ type PodDeclaration struct {
 
 func (x *PodDeclaration) Reset() {
 	*x = PodDeclaration{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[10]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -989,7 +1113,7 @@ func (x *PodDeclaration) String() string {
 func (*PodDeclaration) ProtoMessage() {}
 
 func (x *PodDeclaration) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[10]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1002,7 +1126,7 @@ func (x *PodDeclaration) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PodDeclaration.ProtoReflect.Descriptor instead.
 func (*PodDeclaration) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{10}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *PodDeclaration) GetPodUids() []string {
@@ -1027,7 +1151,7 @@ type PodUpdate struct {
 
 func (x *PodUpdate) Reset() {
 	*x = PodUpdate{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[11]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1039,7 +1163,7 @@ func (x *PodUpdate) String() string {
 func (*PodUpdate) ProtoMessage() {}
 
 func (x *PodUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[11]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1052,7 +1176,7 @@ func (x *PodUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PodUpdate.ProtoReflect.Descriptor instead.
 func (*PodUpdate) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{11}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *PodUpdate) GetAddedPodUids() []string {
@@ -1098,7 +1222,7 @@ type PushAnswer struct {
 
 func (x *PushAnswer) Reset() {
 	*x = PushAnswer{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[12]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1110,7 +1234,7 @@ func (x *PushAnswer) String() string {
 func (*PushAnswer) ProtoMessage() {}
 
 func (x *PushAnswer) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[12]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1123,7 +1247,7 @@ func (x *PushAnswer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushAnswer.ProtoReflect.Descriptor instead.
 func (*PushAnswer) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{12}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *PushAnswer) GetPushId() string {
@@ -1173,7 +1297,7 @@ type GetAnswer struct {
 
 func (x *GetAnswer) Reset() {
 	*x = GetAnswer{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[13]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1185,7 +1309,7 @@ func (x *GetAnswer) String() string {
 func (*GetAnswer) ProtoMessage() {}
 
 func (x *GetAnswer) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[13]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1198,7 +1322,7 @@ func (x *GetAnswer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetAnswer.ProtoReflect.Descriptor instead.
 func (*GetAnswer) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{13}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *GetAnswer) GetRequestId() string {
@@ -1239,7 +1363,7 @@ type ControllerMessage struct {
 
 func (x *ControllerMessage) Reset() {
 	*x = ControllerMessage{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[14]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1251,7 +1375,7 @@ func (x *ControllerMessage) String() string {
 func (*ControllerMessage) ProtoMessage() {}
 
 func (x *ControllerMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[14]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1264,7 +1388,7 @@ func (x *ControllerMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControllerMessage.ProtoReflect.Descriptor instead.
 func (*ControllerMessage) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{14}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ControllerMessage) GetPayload() isControllerMessage_Payload {
@@ -1322,7 +1446,7 @@ type ControllerGet struct {
 
 func (x *ControllerGet) Reset() {
 	*x = ControllerGet{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[15]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1334,7 +1458,7 @@ func (x *ControllerGet) String() string {
 func (*ControllerGet) ProtoMessage() {}
 
 func (x *ControllerGet) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[15]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1347,7 +1471,7 @@ func (x *ControllerGet) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControllerGet.ProtoReflect.Descriptor instead.
 func (*ControllerGet) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{15}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ControllerGet) GetRequestId() string {
@@ -1385,7 +1509,7 @@ type ControllerPush struct {
 
 func (x *ControllerPush) Reset() {
 	*x = ControllerPush{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[16]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1397,7 +1521,7 @@ func (x *ControllerPush) String() string {
 func (*ControllerPush) ProtoMessage() {}
 
 func (x *ControllerPush) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[16]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1410,7 +1534,7 @@ func (x *ControllerPush) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControllerPush.ProtoReflect.Descriptor instead.
 func (*ControllerPush) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{16}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ControllerPush) GetPushId() string {
@@ -1495,8 +1619,8 @@ type StoredBinding struct {
 	Identity string `protobuf:"bytes,2,opt,name=identity,proto3" json:"identity,omitempty"`
 	// Egress policy defining permitted outbound network destinations and credential swaps.
 	Policy *EgressPolicy `protobuf:"bytes,3,opt,name=policy,proto3" json:"policy,omitempty"`
-	// Map of secret name to raw secret bytes.
-	Secrets map[string][]byte `protobuf:"bytes,4,rep,name=secrets,proto3" json:"secrets,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Map of secret name to secret value and optional metadata.
+	Secrets map[string]*Secret `protobuf:"bytes,4,rep,name=secrets,proto3" json:"secrets,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Indicates whether a binding entry exists for the pod.
 	Bound bool `protobuf:"varint,5,opt,name=bound,proto3" json:"bound,omitempty"`
 	// Opaque client-set policy revision string.
@@ -1507,7 +1631,7 @@ type StoredBinding struct {
 
 func (x *StoredBinding) Reset() {
 	*x = StoredBinding{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[17]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1519,7 +1643,7 @@ func (x *StoredBinding) String() string {
 func (*StoredBinding) ProtoMessage() {}
 
 func (x *StoredBinding) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[17]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1532,7 +1656,7 @@ func (x *StoredBinding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StoredBinding.ProtoReflect.Descriptor instead.
 func (*StoredBinding) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{17}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *StoredBinding) GetPodUid() string {
@@ -1556,7 +1680,7 @@ func (x *StoredBinding) GetPolicy() *EgressPolicy {
 	return nil
 }
 
-func (x *StoredBinding) GetSecrets() map[string][]byte {
+func (x *StoredBinding) GetSecrets() map[string]*Secret {
 	if x != nil {
 		return x.Secrets
 	}
@@ -1582,30 +1706,40 @@ var File_pkg_portals_v1_bind_proto protoreflect.FileDescriptor
 const file_pkg_portals_v1_bind_proto_rawDesc = "" +
 	"\n" +
 	"\x19pkg/portals/v1/bind.proto\x12\n" +
-	"portals.v1\x1a\x1bpkg/portals/v1/egress.proto\"\xa2\x01\n" +
+	"portals.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1bpkg/portals/v1/egress.proto\"\xa2\x01\n" +
 	"\tPodPolicy\x12\x17\n" +
 	"\apod_uid\x18\x01 \x01(\tR\x06podUid\x12\x1a\n" +
 	"\bidentity\x18\x02 \x01(\tR\bidentity\x120\n" +
 	"\x06policy\x18\x03 \x01(\v2\x18.portals.v1.EgressPolicyR\x06policy\x12\x12\n" +
 	"\x04wait\x18\x04 \x01(\bR\x04wait\x12\x1a\n" +
-	"\brevision\x18\x05 \x01(\tR\brevision\"\xb9\x01\n" +
+	"\brevision\x18\x05 \x01(\tR\brevision\"\xda\x01\n" +
+	"\x0eSecretMetadata\x129\n" +
+	"\n" +
+	"expires_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\texpiresAt\x12M\n" +
+	"\vannotations\x18\x02 \x03(\v2+.portals.v1.SecretMetadata.AnnotationsEntryR\vannotations\x1a>\n" +
+	"\x10AnnotationsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"[\n" +
+	"\x06Secret\x12\x19\n" +
+	"\x05value\x18\x01 \x01(\fB\x03\x80\x01\x01R\x05value\x126\n" +
+	"\bmetadata\x18\x02 \x01(\v2\x1a.portals.v1.SecretMetadataR\bmetadata\"\xcd\x01\n" +
 	"\n" +
 	"PodSecrets\x12\x17\n" +
 	"\apod_uid\x18\x01 \x01(\tR\x06podUid\x12B\n" +
 	"\asecrets\x18\x02 \x03(\v2#.portals.v1.PodSecrets.SecretsEntryB\x03\x80\x01\x01R\asecrets\x12\x12\n" +
-	"\x04wait\x18\x03 \x01(\bR\x04wait\x1a:\n" +
+	"\x04wait\x18\x03 \x01(\bR\x04wait\x1aN\n" +
 	"\fSecretsEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"\x89\x02\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12(\n" +
+	"\x05value\x18\x02 \x01(\v2\x12.portals.v1.SecretR\x05value:\x028\x01\"\x9d\x02\n" +
 	"\vBindRequest\x12\x17\n" +
 	"\apod_uid\x18\x01 \x01(\tR\x06podUid\x120\n" +
 	"\x06policy\x18\x02 \x01(\v2\x18.portals.v1.EgressPolicyR\x06policy\x12C\n" +
 	"\asecrets\x18\x03 \x03(\v2$.portals.v1.BindRequest.SecretsEntryB\x03\x80\x01\x01R\asecrets\x12\x12\n" +
 	"\x04wait\x18\x04 \x01(\bR\x04wait\x12\x1a\n" +
-	"\brevision\x18\x05 \x01(\tR\brevision\x1a:\n" +
+	"\brevision\x18\x05 \x01(\tR\brevision\x1aN\n" +
 	"\fSecretsEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"\xc3\x01\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12(\n" +
+	"\x05value\x18\x02 \x01(\v2\x12.portals.v1.SecretR\x05value:\x028\x01\"\xc3\x01\n" +
 	"\fBindResponse\x12\x17\n" +
 	"\apod_uid\x18\x01 \x01(\tR\x06podUid\x12\x14\n" +
 	"\x05bound\x18\x02 \x01(\bR\x05bound\x124\n" +
@@ -1627,7 +1761,7 @@ const file_pkg_portals_v1_bind_proto_rawDesc = "" +
 	"\x0erefusal_reason\x18\x04 \x01(\tR\rrefusalReason\"%\n" +
 	"\n" +
 	"GetRequest\x12\x17\n" +
-	"\apod_uid\x18\x01 \x01(\tR\x06podUid\"\x99\x03\n" +
+	"\apod_uid\x18\x01 \x01(\tR\x06podUid\"\xce\x04\n" +
 	"\vGetResponse\x12\x17\n" +
 	"\apod_uid\x18\x01 \x01(\tR\x06podUid\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x12\n" +
@@ -1641,7 +1775,11 @@ const file_pkg_portals_v1_bind_proto_rawDesc = "" +
 	"\x0fmissing_secrets\x18\n" +
 	" \x03(\tR\x0emissingSecrets\x12'\n" +
 	"\x0fsandbox_present\x18\v \x01(\bR\x0esandboxPresent\x12\x1a\n" +
-	"\brevision\x18\f \x01(\tR\brevision\"\xf3\x01\n" +
+	"\brevision\x18\f \x01(\tR\brevision\x12T\n" +
+	"\x0fsecret_metadata\x18\r \x03(\v2+.portals.v1.GetResponse.SecretMetadataEntryR\x0esecretMetadata\x1a]\n" +
+	"\x13SecretMetadataEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x120\n" +
+	"\x05value\x18\x02 \x01(\v2\x1a.portals.v1.SecretMetadataR\x05value:\x028\x01\"\xf3\x01\n" +
 	"\vNodeMessage\x12>\n" +
 	"\vdeclaration\x18\x01 \x01(\v2\x1a.portals.v1.PodDeclarationH\x00R\vdeclaration\x12/\n" +
 	"\x06update\x18\x02 \x01(\v2\x15.portals.v1.PodUpdateH\x00R\x06update\x120\n" +
@@ -1679,17 +1817,17 @@ const file_pkg_portals_v1_bind_proto_rawDesc = "" +
 	"\x06policy\x18\x02 \x01(\v2\x15.portals.v1.PodPolicyH\x00R\x06policy\x127\n" +
 	"\asecrets\x18\x03 \x01(\v2\x16.portals.v1.PodSecretsB\x03\x80\x01\x01H\x00R\asecrets\x123\n" +
 	"\x06unbind\x18\x04 \x01(\v2\x19.portals.v1.UnbindRequestH\x00R\x06unbindB\b\n" +
-	"\x06action\"\xab\x02\n" +
+	"\x06action\"\xbf\x02\n" +
 	"\rStoredBinding\x12\x17\n" +
 	"\apod_uid\x18\x01 \x01(\tR\x06podUid\x12\x1a\n" +
 	"\bidentity\x18\x02 \x01(\tR\bidentity\x120\n" +
 	"\x06policy\x18\x03 \x01(\v2\x18.portals.v1.EgressPolicyR\x06policy\x12E\n" +
 	"\asecrets\x18\x04 \x03(\v2&.portals.v1.StoredBinding.SecretsEntryB\x03\x80\x01\x01R\asecrets\x12\x14\n" +
 	"\x05bound\x18\x05 \x01(\bR\x05bound\x12\x1a\n" +
-	"\brevision\x18\x06 \x01(\tR\brevision\x1a:\n" +
+	"\brevision\x18\x06 \x01(\tR\brevision\x1aN\n" +
 	"\fSecretsEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01*\x93\x01\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12(\n" +
+	"\x05value\x18\x02 \x01(\v2\x12.portals.v1.SecretR\x05value:\x028\x01*\x93\x01\n" +
 	"\x10AcceptanceStatus\x12!\n" +
 	"\x1dACCEPTANCE_STATUS_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aACCEPTANCE_STATUS_ACCEPTED\x10\x01\x12\x1d\n" +
@@ -1716,70 +1854,83 @@ func file_pkg_portals_v1_bind_proto_rawDescGZIP() []byte {
 }
 
 var file_pkg_portals_v1_bind_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_pkg_portals_v1_bind_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
+var file_pkg_portals_v1_bind_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
 var file_pkg_portals_v1_bind_proto_goTypes = []any{
 	(AcceptanceStatus)(0),         // 0: portals.v1.AcceptanceStatus
 	(*PodPolicy)(nil),             // 1: portals.v1.PodPolicy
-	(*PodSecrets)(nil),            // 2: portals.v1.PodSecrets
-	(*BindRequest)(nil),           // 3: portals.v1.BindRequest
-	(*BindResponse)(nil),          // 4: portals.v1.BindResponse
-	(*InjectSecretsResponse)(nil), // 5: portals.v1.InjectSecretsResponse
-	(*UnbindRequest)(nil),         // 6: portals.v1.UnbindRequest
-	(*UnbindResponse)(nil),        // 7: portals.v1.UnbindResponse
-	(*GetRequest)(nil),            // 8: portals.v1.GetRequest
-	(*GetResponse)(nil),           // 9: portals.v1.GetResponse
-	(*NodeMessage)(nil),           // 10: portals.v1.NodeMessage
-	(*PodDeclaration)(nil),        // 11: portals.v1.PodDeclaration
-	(*PodUpdate)(nil),             // 12: portals.v1.PodUpdate
-	(*PushAnswer)(nil),            // 13: portals.v1.PushAnswer
-	(*GetAnswer)(nil),             // 14: portals.v1.GetAnswer
-	(*ControllerMessage)(nil),     // 15: portals.v1.ControllerMessage
-	(*ControllerGet)(nil),         // 16: portals.v1.ControllerGet
-	(*ControllerPush)(nil),        // 17: portals.v1.ControllerPush
-	(*StoredBinding)(nil),         // 18: portals.v1.StoredBinding
-	nil,                           // 19: portals.v1.PodSecrets.SecretsEntry
-	nil,                           // 20: portals.v1.BindRequest.SecretsEntry
-	nil,                           // 21: portals.v1.StoredBinding.SecretsEntry
-	(*EgressPolicy)(nil),          // 22: portals.v1.EgressPolicy
+	(*SecretMetadata)(nil),        // 2: portals.v1.SecretMetadata
+	(*Secret)(nil),                // 3: portals.v1.Secret
+	(*PodSecrets)(nil),            // 4: portals.v1.PodSecrets
+	(*BindRequest)(nil),           // 5: portals.v1.BindRequest
+	(*BindResponse)(nil),          // 6: portals.v1.BindResponse
+	(*InjectSecretsResponse)(nil), // 7: portals.v1.InjectSecretsResponse
+	(*UnbindRequest)(nil),         // 8: portals.v1.UnbindRequest
+	(*UnbindResponse)(nil),        // 9: portals.v1.UnbindResponse
+	(*GetRequest)(nil),            // 10: portals.v1.GetRequest
+	(*GetResponse)(nil),           // 11: portals.v1.GetResponse
+	(*NodeMessage)(nil),           // 12: portals.v1.NodeMessage
+	(*PodDeclaration)(nil),        // 13: portals.v1.PodDeclaration
+	(*PodUpdate)(nil),             // 14: portals.v1.PodUpdate
+	(*PushAnswer)(nil),            // 15: portals.v1.PushAnswer
+	(*GetAnswer)(nil),             // 16: portals.v1.GetAnswer
+	(*ControllerMessage)(nil),     // 17: portals.v1.ControllerMessage
+	(*ControllerGet)(nil),         // 18: portals.v1.ControllerGet
+	(*ControllerPush)(nil),        // 19: portals.v1.ControllerPush
+	(*StoredBinding)(nil),         // 20: portals.v1.StoredBinding
+	nil,                           // 21: portals.v1.SecretMetadata.AnnotationsEntry
+	nil,                           // 22: portals.v1.PodSecrets.SecretsEntry
+	nil,                           // 23: portals.v1.BindRequest.SecretsEntry
+	nil,                           // 24: portals.v1.GetResponse.SecretMetadataEntry
+	nil,                           // 25: portals.v1.StoredBinding.SecretsEntry
+	(*EgressPolicy)(nil),          // 26: portals.v1.EgressPolicy
+	(*timestamppb.Timestamp)(nil), // 27: google.protobuf.Timestamp
 }
 var file_pkg_portals_v1_bind_proto_depIdxs = []int32{
-	22, // 0: portals.v1.PodPolicy.policy:type_name -> portals.v1.EgressPolicy
-	19, // 1: portals.v1.PodSecrets.secrets:type_name -> portals.v1.PodSecrets.SecretsEntry
-	22, // 2: portals.v1.BindRequest.policy:type_name -> portals.v1.EgressPolicy
-	20, // 3: portals.v1.BindRequest.secrets:type_name -> portals.v1.BindRequest.SecretsEntry
-	0,  // 4: portals.v1.BindResponse.status:type_name -> portals.v1.AcceptanceStatus
-	0,  // 5: portals.v1.InjectSecretsResponse.status:type_name -> portals.v1.AcceptanceStatus
-	0,  // 6: portals.v1.UnbindResponse.status:type_name -> portals.v1.AcceptanceStatus
-	22, // 7: portals.v1.GetResponse.policy:type_name -> portals.v1.EgressPolicy
-	0,  // 8: portals.v1.GetResponse.status:type_name -> portals.v1.AcceptanceStatus
-	11, // 9: portals.v1.NodeMessage.declaration:type_name -> portals.v1.PodDeclaration
-	12, // 10: portals.v1.NodeMessage.update:type_name -> portals.v1.PodUpdate
-	13, // 11: portals.v1.NodeMessage.answer:type_name -> portals.v1.PushAnswer
-	14, // 12: portals.v1.NodeMessage.get_answer:type_name -> portals.v1.GetAnswer
-	0,  // 13: portals.v1.PushAnswer.status:type_name -> portals.v1.AcceptanceStatus
-	9,  // 14: portals.v1.GetAnswer.response:type_name -> portals.v1.GetResponse
-	17, // 15: portals.v1.ControllerMessage.push:type_name -> portals.v1.ControllerPush
-	16, // 16: portals.v1.ControllerMessage.get:type_name -> portals.v1.ControllerGet
-	1,  // 17: portals.v1.ControllerPush.policy:type_name -> portals.v1.PodPolicy
-	2,  // 18: portals.v1.ControllerPush.secrets:type_name -> portals.v1.PodSecrets
-	6,  // 19: portals.v1.ControllerPush.unbind:type_name -> portals.v1.UnbindRequest
-	22, // 20: portals.v1.StoredBinding.policy:type_name -> portals.v1.EgressPolicy
-	21, // 21: portals.v1.StoredBinding.secrets:type_name -> portals.v1.StoredBinding.SecretsEntry
-	1,  // 22: portals.v1.PodBindService.Bind:input_type -> portals.v1.PodPolicy
-	2,  // 23: portals.v1.PodBindService.InjectSecrets:input_type -> portals.v1.PodSecrets
-	6,  // 24: portals.v1.PodBindService.Unbind:input_type -> portals.v1.UnbindRequest
-	8,  // 25: portals.v1.PodBindService.Get:input_type -> portals.v1.GetRequest
-	10, // 26: portals.v1.NodeStreamService.Stream:input_type -> portals.v1.NodeMessage
-	4,  // 27: portals.v1.PodBindService.Bind:output_type -> portals.v1.BindResponse
-	5,  // 28: portals.v1.PodBindService.InjectSecrets:output_type -> portals.v1.InjectSecretsResponse
-	7,  // 29: portals.v1.PodBindService.Unbind:output_type -> portals.v1.UnbindResponse
-	9,  // 30: portals.v1.PodBindService.Get:output_type -> portals.v1.GetResponse
-	15, // 31: portals.v1.NodeStreamService.Stream:output_type -> portals.v1.ControllerMessage
-	27, // [27:32] is the sub-list for method output_type
-	22, // [22:27] is the sub-list for method input_type
-	22, // [22:22] is the sub-list for extension type_name
-	22, // [22:22] is the sub-list for extension extendee
-	0,  // [0:22] is the sub-list for field type_name
+	26, // 0: portals.v1.PodPolicy.policy:type_name -> portals.v1.EgressPolicy
+	27, // 1: portals.v1.SecretMetadata.expires_at:type_name -> google.protobuf.Timestamp
+	21, // 2: portals.v1.SecretMetadata.annotations:type_name -> portals.v1.SecretMetadata.AnnotationsEntry
+	2,  // 3: portals.v1.Secret.metadata:type_name -> portals.v1.SecretMetadata
+	22, // 4: portals.v1.PodSecrets.secrets:type_name -> portals.v1.PodSecrets.SecretsEntry
+	26, // 5: portals.v1.BindRequest.policy:type_name -> portals.v1.EgressPolicy
+	23, // 6: portals.v1.BindRequest.secrets:type_name -> portals.v1.BindRequest.SecretsEntry
+	0,  // 7: portals.v1.BindResponse.status:type_name -> portals.v1.AcceptanceStatus
+	0,  // 8: portals.v1.InjectSecretsResponse.status:type_name -> portals.v1.AcceptanceStatus
+	0,  // 9: portals.v1.UnbindResponse.status:type_name -> portals.v1.AcceptanceStatus
+	26, // 10: portals.v1.GetResponse.policy:type_name -> portals.v1.EgressPolicy
+	0,  // 11: portals.v1.GetResponse.status:type_name -> portals.v1.AcceptanceStatus
+	24, // 12: portals.v1.GetResponse.secret_metadata:type_name -> portals.v1.GetResponse.SecretMetadataEntry
+	13, // 13: portals.v1.NodeMessage.declaration:type_name -> portals.v1.PodDeclaration
+	14, // 14: portals.v1.NodeMessage.update:type_name -> portals.v1.PodUpdate
+	15, // 15: portals.v1.NodeMessage.answer:type_name -> portals.v1.PushAnswer
+	16, // 16: portals.v1.NodeMessage.get_answer:type_name -> portals.v1.GetAnswer
+	0,  // 17: portals.v1.PushAnswer.status:type_name -> portals.v1.AcceptanceStatus
+	11, // 18: portals.v1.GetAnswer.response:type_name -> portals.v1.GetResponse
+	19, // 19: portals.v1.ControllerMessage.push:type_name -> portals.v1.ControllerPush
+	18, // 20: portals.v1.ControllerMessage.get:type_name -> portals.v1.ControllerGet
+	1,  // 21: portals.v1.ControllerPush.policy:type_name -> portals.v1.PodPolicy
+	4,  // 22: portals.v1.ControllerPush.secrets:type_name -> portals.v1.PodSecrets
+	8,  // 23: portals.v1.ControllerPush.unbind:type_name -> portals.v1.UnbindRequest
+	26, // 24: portals.v1.StoredBinding.policy:type_name -> portals.v1.EgressPolicy
+	25, // 25: portals.v1.StoredBinding.secrets:type_name -> portals.v1.StoredBinding.SecretsEntry
+	3,  // 26: portals.v1.PodSecrets.SecretsEntry.value:type_name -> portals.v1.Secret
+	3,  // 27: portals.v1.BindRequest.SecretsEntry.value:type_name -> portals.v1.Secret
+	2,  // 28: portals.v1.GetResponse.SecretMetadataEntry.value:type_name -> portals.v1.SecretMetadata
+	3,  // 29: portals.v1.StoredBinding.SecretsEntry.value:type_name -> portals.v1.Secret
+	1,  // 30: portals.v1.PodBindService.Bind:input_type -> portals.v1.PodPolicy
+	4,  // 31: portals.v1.PodBindService.InjectSecrets:input_type -> portals.v1.PodSecrets
+	8,  // 32: portals.v1.PodBindService.Unbind:input_type -> portals.v1.UnbindRequest
+	10, // 33: portals.v1.PodBindService.Get:input_type -> portals.v1.GetRequest
+	12, // 34: portals.v1.NodeStreamService.Stream:input_type -> portals.v1.NodeMessage
+	6,  // 35: portals.v1.PodBindService.Bind:output_type -> portals.v1.BindResponse
+	7,  // 36: portals.v1.PodBindService.InjectSecrets:output_type -> portals.v1.InjectSecretsResponse
+	9,  // 37: portals.v1.PodBindService.Unbind:output_type -> portals.v1.UnbindResponse
+	11, // 38: portals.v1.PodBindService.Get:output_type -> portals.v1.GetResponse
+	17, // 39: portals.v1.NodeStreamService.Stream:output_type -> portals.v1.ControllerMessage
+	35, // [35:40] is the sub-list for method output_type
+	30, // [30:35] is the sub-list for method input_type
+	30, // [30:30] is the sub-list for extension type_name
+	30, // [30:30] is the sub-list for extension extendee
+	0,  // [0:30] is the sub-list for field type_name
 }
 
 func init() { file_pkg_portals_v1_bind_proto_init() }
@@ -1788,17 +1939,17 @@ func file_pkg_portals_v1_bind_proto_init() {
 		return
 	}
 	file_pkg_portals_v1_egress_proto_init()
-	file_pkg_portals_v1_bind_proto_msgTypes[9].OneofWrappers = []any{
+	file_pkg_portals_v1_bind_proto_msgTypes[11].OneofWrappers = []any{
 		(*NodeMessage_Declaration)(nil),
 		(*NodeMessage_Update)(nil),
 		(*NodeMessage_Answer)(nil),
 		(*NodeMessage_GetAnswer_)(nil),
 	}
-	file_pkg_portals_v1_bind_proto_msgTypes[14].OneofWrappers = []any{
+	file_pkg_portals_v1_bind_proto_msgTypes[16].OneofWrappers = []any{
 		(*ControllerMessage_Push)(nil),
 		(*ControllerMessage_Get)(nil),
 	}
-	file_pkg_portals_v1_bind_proto_msgTypes[16].OneofWrappers = []any{
+	file_pkg_portals_v1_bind_proto_msgTypes[18].OneofWrappers = []any{
 		(*ControllerPush_Policy)(nil),
 		(*ControllerPush_Secrets)(nil),
 		(*ControllerPush_Unbind)(nil),
@@ -1809,7 +1960,7 @@ func file_pkg_portals_v1_bind_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_portals_v1_bind_proto_rawDesc), len(file_pkg_portals_v1_bind_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   21,
+			NumMessages:   25,
 			NumExtensions: 0,
 			NumServices:   2,
 		},
