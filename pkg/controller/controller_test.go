@@ -303,7 +303,7 @@ func TestController_InjectSecrets_WaitPending_MissingSecrets(t *testing.T) {
 
 	resp, err := env.client.InjectSecrets(clientCtx(t, "allowed-token"), &portalsv1.PodSecrets{
 		PodUid:  "pod-123",
-		Secrets: map[string][]byte{"github-token": []byte("token-value")},
+		Secrets: map[string]*portalsv1.Secret{"github-token": {Value: []byte("token-value")}},
 		Wait:    true,
 	})
 	if err != nil {
@@ -509,8 +509,8 @@ func TestController_InjectSecrets_Routing(t *testing.T) {
 	env := newTestEnv(t)
 	defer env.stop()
 
-	secrets := map[string][]byte{
-		"token": []byte("test-secret-value"),
+	secrets := map[string]*portalsv1.Secret{
+		"token": {Value: []byte("test-secret-value")},
 	}
 
 	// 1. With wait -> returns accepted answer
@@ -818,8 +818,8 @@ func TestController_NoSecretsInLogs(t *testing.T) {
 
 	_, err := env.client.InjectSecrets(clientCtx(t, "allowed-token"), &portalsv1.PodSecrets{
 		PodUid: podUID,
-		Secrets: map[string][]byte{
-			"api_token": []byte(secretValue),
+		Secrets: map[string]*portalsv1.Secret{
+			"api_token": {Value: []byte(secretValue)},
 		},
 		Wait: true,
 	})
@@ -876,7 +876,7 @@ func TestController_Concurrency(t *testing.T) {
 			defer wg.Done()
 			_, _ = env.client.InjectSecrets(clientCtx(t, "allowed-token"), &portalsv1.PodSecrets{
 				PodUid:  "concurrent-pod",
-				Secrets: map[string][]byte{"k": []byte("v")},
+				Secrets: map[string]*portalsv1.Secret{"k": {Value: []byte("v")}},
 				Wait:    false,
 			})
 		}(i)

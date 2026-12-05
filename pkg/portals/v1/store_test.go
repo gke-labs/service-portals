@@ -31,6 +31,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func mustNewStore(t *testing.T, dir string) *BindingStore {
@@ -80,9 +81,9 @@ func invalidTestPolicy() *EgressPolicy {
 	}
 }
 
-func TestSecret_Redaction(t *testing.T) {
+func TestSecretBytes_Redaction(t *testing.T) {
 	const rawToken = "ghp_super_secret_token_12345"
-	secret := Secret{value: []byte(rawToken)}
+	secret := SecretBytes{value: []byte(rawToken)}
 
 	for _, text := range []string{
 		secret.String(),
@@ -229,9 +230,9 @@ func TestBindingStore_InjectSecretsReplacement(t *testing.T) {
 	}
 
 	// Initial injection
-	initial := map[string][]byte{
-		"token1": []byte("value1"),
-		"token2": []byte("value2"),
+	initial := map[string]*Secret{
+		"token1": {Value: []byte("value1")},
+		"token2": {Value: []byte("value2")},
 	}
 	resp, err := store.InjectSecrets(ctx, &PodSecrets{
 		PodUid:  "pod-1",
@@ -255,16 +256,16 @@ func TestBindingStore_InjectSecretsReplacement(t *testing.T) {
 	}
 
 	// Modifying original input map does not affect store
-	initial["token1"][0] = 'Z'
+	initial["token1"].Value[0] = 'Z'
 	sec1Again, _ := store.ResolveSecret("pod-1", "token1")
 	if string(sec1Again.Bytes()) != "value1" {
 		t.Errorf("mutating input map affected store secret: %q", sec1Again.Bytes())
 	}
 
 	// Second injection replaces the entire set (does not merge)
-	replacement := map[string][]byte{
-		"token2": []byte("new-value2"),
-		"token3": []byte("value3"),
+	replacement := map[string]*Secret{
+		"token2": {Value: []byte("new-value2")},
+		"token3": {Value: []byte("value3")},
 	}
 	if _, err := store.InjectSecrets(ctx, &PodSecrets{
 		PodUid:  "pod-1",
@@ -310,8 +311,8 @@ func TestBindingStore_UnbindRemovesBoth(t *testing.T) {
 	}
 	if _, err := store.InjectSecrets(ctx, &PodSecrets{
 		PodUid: "pod-1",
-		Secrets: map[string][]byte{
-			"tok": []byte("secret-token"),
+		Secrets: map[string]*Secret{
+			"tok": {Value: []byte("secret-token")},
 		},
 	}); err != nil {
 		t.Fatalf("unexpected inject error: %v", err)
@@ -383,7 +384,7 @@ func TestBindingStore_OrderOfOperations(t *testing.T) {
 	s1 := mustNewStore(t, "")
 	if _, err := s1.InjectSecrets(ctx, &PodSecrets{
 		PodUid:  "pod-1",
-		Secrets: map[string][]byte{"tok": []byte("sec")},
+		Secrets: map[string]*Secret{"tok": {Value: []byte("sec")}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -420,7 +421,7 @@ func TestBindingStore_OrderOfOperations(t *testing.T) {
 	}
 	if _, err := s2.InjectSecrets(ctx, &PodSecrets{
 		PodUid:  "pod-2",
-		Secrets: map[string][]byte{"tok": []byte("sec2")},
+		Secrets: map[string]*Secret{"tok": {Value: []byte("sec2")}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +447,7 @@ func TestBindingStore_SelfContainedPerPod(t *testing.T) {
 	}
 	if _, err := store.InjectSecrets(ctx, &PodSecrets{
 		PodUid:  "pod-A",
-		Secrets: map[string][]byte{"secret": []byte("secA")},
+		Secrets: map[string]*Secret{"secret": {Value: []byte("secA")}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -460,7 +461,7 @@ func TestBindingStore_SelfContainedPerPod(t *testing.T) {
 	}
 	if _, err := store.InjectSecrets(ctx, &PodSecrets{
 		PodUid:  "pod-B",
-		Secrets: map[string][]byte{"secret": []byte("secB")},
+		Secrets: map[string]*Secret{"secret": {Value: []byte("secB")}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -515,8 +516,8 @@ func TestBindingStore_ConcurrentUse(t *testing.T) {
 				case 1:
 					_, _ = store.InjectSecrets(ctx, &PodSecrets{
 						PodUid: podUID,
-						Secrets: map[string][]byte{
-							"key": []byte(fmt.Sprintf("val-%d-%d", workerID, i)),
+						Secrets: map[string]*Secret{
+							"key": {Value: []byte(fmt.Sprintf("val-%d-%d", workerID, i))},
 						},
 					})
 				case 2:
@@ -596,7 +597,7 @@ func TestBindingStore_Acceptance(t *testing.T) {
 	// Inject one secret
 	if _, err := store.InjectSecrets(ctx, &PodSecrets{
 		PodUid:  "pod-1",
-		Secrets: map[string][]byte{"token-1": []byte("val-1")},
+		Secrets: map[string]*Secret{"token-1": {Value: []byte("val-1")}},
 	}); err != nil {
 		t.Fatalf("InjectSecrets failed: %v", err)
 	}
@@ -611,7 +612,7 @@ func TestBindingStore_Acceptance(t *testing.T) {
 	// Inject all secrets
 	if _, err := store.InjectSecrets(ctx, &PodSecrets{
 		PodUid:  "pod-1",
-		Secrets: map[string][]byte{"token-1": []byte("val-1"), "token-2": []byte("val-2")},
+		Secrets: map[string]*Secret{"token-1": {Value: []byte("val-1")}, "token-2": {Value: []byte("val-2")}},
 	}); err != nil {
 		t.Fatalf("InjectSecrets failed: %v", err)
 	}
@@ -641,8 +642,8 @@ func TestBindingStore_DurabilityAcrossRestart(t *testing.T) {
 	}
 	if _, err := s1.InjectSecrets(ctx, &PodSecrets{
 		PodUid: "pod-1",
-		Secrets: map[string][]byte{
-			"github-token": []byte("ghp_secret123"),
+		Secrets: map[string]*Secret{
+			"github-token": {Value: []byte("ghp_secret123")},
 		},
 	}); err != nil {
 		t.Fatalf("InjectSecrets failed: %v", err)
@@ -970,7 +971,7 @@ func TestBindingStore_FailedWriteFailsCall(t *testing.T) {
 	// InjectSecrets must fail and leave secrets unset
 	_, err = s.InjectSecrets(ctx, &PodSecrets{
 		PodUid:  "pod-1",
-		Secrets: map[string][]byte{"k": []byte("v")},
+		Secrets: map[string]*Secret{"k": {Value: []byte("v")}},
 	})
 	if err == nil {
 		t.Error("expected InjectSecrets to fail when write fails")
@@ -1059,7 +1060,7 @@ func TestBindingStore_WaitMissingSecrets(t *testing.T) {
 	// 2. Inject one secret with wait=true reports PENDING with remaining missing secret
 	injectResp, err := store.InjectSecrets(ctx, &PodSecrets{
 		PodUid:  "pod-1",
-		Secrets: map[string][]byte{"token-1": []byte("val-1")},
+		Secrets: map[string]*Secret{"token-1": {Value: []byte("val-1")}},
 		Wait:    true,
 	})
 	if err != nil {
@@ -1075,7 +1076,7 @@ func TestBindingStore_WaitMissingSecrets(t *testing.T) {
 	// 3. Inject all secrets with wait=true reports ACCEPTED with no missing secrets
 	injectResp, err = store.InjectSecrets(ctx, &PodSecrets{
 		PodUid:  "pod-1",
-		Secrets: map[string][]byte{"token-1": []byte("val-1"), "token-2": []byte("val-2")},
+		Secrets: map[string]*Secret{"token-1": {Value: []byte("val-1")}, "token-2": {Value: []byte("val-2")}},
 		Wait:    true,
 	})
 	if err != nil {
@@ -1131,7 +1132,7 @@ func TestBindingStore_GetStateAndRevision(t *testing.T) {
 	}
 
 	// InjectSecrets preserves revision and moves status to ACCEPTED
-	if _, err := store.InjectSecrets(ctx, &PodSecrets{PodUid: "pod-1", Secrets: map[string][]byte{"github-token": []byte("tok")}}); err != nil {
+	if _, err := store.InjectSecrets(ctx, &PodSecrets{PodUid: "pod-1", Secrets: map[string]*Secret{"github-token": {Value: []byte("tok")}}}); err != nil {
 		t.Fatalf("InjectSecrets failed: %v", err)
 	}
 	resp, err = store.Get(ctx, &GetRequest{PodUid: "pod-1"})
@@ -1151,7 +1152,7 @@ func TestBindingStore_DropExpiredAbsent(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.InjectSecrets(ctx, &PodSecrets{PodUid: "secrets-only", Secrets: map[string][]byte{"k": []byte("v")}}); err != nil {
+	if _, err := s.InjectSecrets(ctx, &PodSecrets{PodUid: "secrets-only", Secrets: map[string]*Secret{"k": {Value: []byte("v")}}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, e := range s.pods {
@@ -1161,7 +1162,7 @@ func TestBindingStore_DropExpiredAbsent(t *testing.T) {
 	if _, err := s.Bind(ctx, &PodPolicy{PodUid: "rebound", Policy: validTestPolicy()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.InjectSecrets(ctx, &PodSecrets{PodUid: "refreshed", Secrets: map[string][]byte{"k": []byte("v2")}}); err != nil {
+	if _, err := s.InjectSecrets(ctx, &PodSecrets{PodUid: "refreshed", Secrets: map[string]*Secret{"k": {Value: []byte("v2")}}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.DropExpiredAbsent(time.Now().Add(-5*time.Minute), nil); !slices.Equal(got, []string{"secrets-only", "stale"}) {
@@ -1177,5 +1178,122 @@ func TestBindingStore_DropExpiredAbsent(t *testing.T) {
 	}
 	if got := s2.DropExpiredAbsent(time.Now().Add(time.Second), nil); !slices.Equal(got, []string{"rebound", "refreshed"}) {
 		t.Fatalf("loaded entries not dropped past TTL: %v", got)
+	}
+}
+
+func TestBindingStore_SecretMetadata(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "bindings")
+	s := mustNewStore(t, dir)
+
+	// Reject nil *Secret entry with InvalidArgument.
+	if _, err := s.InjectSecrets(ctx, &PodSecrets{
+		PodUid:  "pod-1",
+		Secrets: map[string]*Secret{"bad": nil},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("InjectSecrets with nil Secret = %v, want InvalidArgument", err)
+	}
+
+	exp1 := time.Date(2026, 12, 5, 18, 30, 0, 0, time.UTC)
+	inMeta := &SecretMetadata{
+		ExpiresAt:   timestamppb.New(exp1),
+		Annotations: map[string]string{"issuer": "gcp", "account": "sa@proj"},
+	}
+
+	// InjectSecrets before Bind: Get returns SecretMetadata with Bound=false.
+	if _, err := s.InjectSecrets(ctx, &PodSecrets{
+		PodUid: "pod-1",
+		Secrets: map[string]*Secret{
+			"github-token": {Value: []byte("tok-1"), Metadata: inMeta},
+			"plain-token":  {Value: []byte("tok-2")},
+		},
+	}); err != nil {
+		t.Fatalf("InjectSecrets failed: %v", err)
+	}
+
+	// Mutating caller's metadata must not affect stored metadata.
+	inMeta.ExpiresAt.Seconds += 3600
+	inMeta.Annotations["issuer"] = "mutated"
+
+	getBeforeBind, err := s.Get(ctx, &GetRequest{PodUid: "pod-1"})
+	if err != nil {
+		t.Fatalf("Get before bind failed: %v", err)
+	}
+	if getBeforeBind.GetBound() {
+		t.Fatalf("expected Bound=false before Bind")
+	}
+	wantMeta := &SecretMetadata{
+		ExpiresAt:   timestamppb.New(exp1),
+		Annotations: map[string]string{"issuer": "gcp", "account": "sa@proj"},
+	}
+	if got := getBeforeBind.GetSecretMetadata()["github-token"]; !proto.Equal(got, wantMeta) {
+		t.Fatalf("before-bind github-token metadata = %v, want %v", got, wantMeta)
+	}
+	if got, ok := getBeforeBind.GetSecretMetadata()["plain-token"]; !ok || got == nil || !proto.Equal(got, &SecretMetadata{}) {
+		t.Fatalf("before-bind plain-token metadata = %v (ok=%v), want empty SecretMetadata", got, ok)
+	}
+
+	// Bind preserves secret metadata and returns cloned copies on Get.
+	if _, err := s.Bind(ctx, &PodPolicy{PodUid: "pod-1", Policy: validTestPolicy()}); err != nil {
+		t.Fatalf("Bind failed: %v", err)
+	}
+	resp, err := s.Get(ctx, &GetRequest{PodUid: "pod-1"})
+	if err != nil {
+		t.Fatalf("Get after bind failed: %v", err)
+	}
+	if !proto.Equal(resp.GetSecretMetadata()["github-token"], wantMeta) {
+		t.Fatalf("after-bind github-token metadata = %v, want %v", resp.GetSecretMetadata()["github-token"], wantMeta)
+	}
+	// Mutating returned GetResponse metadata must not affect subsequent Get calls.
+	resp.GetSecretMetadata()["github-token"].Annotations["issuer"] = "tampered"
+	resp.GetSecretMetadata()["github-token"].ExpiresAt.Seconds = 0
+
+	resp2, err := s.Get(ctx, &GetRequest{PodUid: "pod-1"})
+	if err != nil {
+		t.Fatalf("second Get failed: %v", err)
+	}
+	if !proto.Equal(resp2.GetSecretMetadata()["github-token"], wantMeta) {
+		t.Fatalf("stored metadata mutated via GetResponse: got %v, want %v", resp2.GetSecretMetadata()["github-token"], wantMeta)
+	}
+
+	// Disk persistence and reload preserves both secret bytes and metadata.
+	reloaded := mustNewStore(t, dir)
+	reloadedResp, err := reloaded.Get(ctx, &GetRequest{PodUid: "pod-1"})
+	if err != nil {
+		t.Fatalf("reloaded Get failed: %v", err)
+	}
+	if !proto.Equal(reloadedResp.GetSecretMetadata()["github-token"], wantMeta) {
+		t.Fatalf("reloaded github-token metadata = %v, want %v", reloadedResp.GetSecretMetadata()["github-token"], wantMeta)
+	}
+	if got, ok := reloadedResp.GetSecretMetadata()["plain-token"]; !ok || !proto.Equal(got, &SecretMetadata{}) {
+		t.Fatalf("reloaded plain-token metadata = %v (ok=%v), want empty SecretMetadata", got, ok)
+	}
+	if sec, ok := reloaded.ResolveSecret("pod-1", "github-token"); !ok || string(sec.Bytes()) != "tok-1" {
+		t.Fatalf("reloaded secret = %q (ok=%v), want tok-1", sec.Bytes(), ok)
+	}
+
+	// Replacing secrets overwrites previous metadata and drops removed secrets.
+	exp2 := time.Date(2026, 12, 5, 19, 45, 0, 0, time.UTC)
+	wantMeta2 := &SecretMetadata{
+		ExpiresAt:   timestamppb.New(exp2),
+		Annotations: map[string]string{"generation": "2"},
+	}
+	if _, err := reloaded.InjectSecrets(ctx, &PodSecrets{
+		PodUid: "pod-1",
+		Secrets: map[string]*Secret{
+			"github-token": {Value: []byte("tok-1-v2"), Metadata: wantMeta2},
+		},
+	}); err != nil {
+		t.Fatalf("InjectSecrets replacement failed: %v", err)
+	}
+	replacedResp, err := reloaded.Get(ctx, &GetRequest{PodUid: "pod-1"})
+	if err != nil {
+		t.Fatalf("Get after replace failed: %v", err)
+	}
+	if len(replacedResp.GetSecretMetadata()) != 1 {
+		t.Fatalf("expected 1 secret metadata entry after replacement, got %v", replacedResp.GetSecretMetadata())
+	}
+	if !proto.Equal(replacedResp.GetSecretMetadata()["github-token"], wantMeta2) {
+		t.Fatalf("replaced github-token metadata = %v, want %v", replacedResp.GetSecretMetadata()["github-token"], wantMeta2)
 	}
 }

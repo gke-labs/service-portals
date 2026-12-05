@@ -110,8 +110,8 @@ func TestServePodBindService_Lifecycle(t *testing.T) {
 	// 4. Inject secrets
 	injectResp, err := client.InjectSecrets(t.Context(), &portalsv1.PodSecrets{
 		PodUid: podUID,
-		Secrets: map[string][]byte{
-			"my-token": []byte("super-secret-token"),
+		Secrets: map[string]*portalsv1.Secret{
+			"my-token": {Value: []byte("super-secret-token")},
 		},
 	})
 	if err != nil {

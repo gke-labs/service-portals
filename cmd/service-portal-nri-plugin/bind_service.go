@@ -144,9 +144,9 @@ func runBindServiceInjectSecrets(ctx context.Context, args []string, stdin io.Re
 	if err := json.Unmarshal(data, &rawSecrets); err != nil {
 		return errors.New("secrets file is not valid")
 	}
-	secrets := make(map[string][]byte, len(rawSecrets))
+	secrets := make(map[string]*portalsv1.Secret, len(rawSecrets))
 	for k, v := range rawSecrets {
-		secrets[k] = []byte(v)
+		secrets[k] = &portalsv1.Secret{Value: []byte(v)}
 	}
 	return withBindClient(ctx, *sock, func(ctx context.Context, client portalsv1.PodBindServiceClient) error {
 		resp, err := client.InjectSecrets(ctx, &portalsv1.PodSecrets{PodUid: *uid, Secrets: secrets})

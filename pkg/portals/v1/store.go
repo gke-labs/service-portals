@@ -34,35 +34,40 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Secret holds sensitive token bytes. Its formatting and logging representations
+// SecretBytes holds sensitive token bytes. Its formatting and logging representations
 // never include the underlying value to prevent accidental secret leakage.
-type Secret struct {
+type SecretBytes struct {
 	value []byte
 }
 
 // String returns "[REDACTED]" to prevent secret leakage.
-func (s Secret) String() string { return "[REDACTED]" }
+func (s SecretBytes) String() string { return "[REDACTED]" }
 
 // GoString returns "[REDACTED]" to prevent secret leakage in %#v formats.
-func (s Secret) GoString() string { return "[REDACTED]" }
+func (s SecretBytes) GoString() string { return "[REDACTED]" }
 
 // Format implements fmt.Formatter so secret bytes are never printed by fmt verbs.
-func (s Secret) Format(f fmt.State, c rune) {
+func (s SecretBytes) Format(f fmt.State, c rune) {
 	if _, err := io.WriteString(f, "[REDACTED]"); err != nil {
 		return
 	}
 }
 
 // LogValue implements slog.LogValuer so slog never logs secret bytes.
-func (s Secret) LogValue() slog.Value { return slog.StringValue("[REDACTED]") }
+func (s SecretBytes) LogValue() slog.Value { return slog.StringValue("[REDACTED]") }
 
 // Bytes returns a copy of the secret token bytes.
-func (s Secret) Bytes() []byte { return bytes.Clone(s.value) }
+func (s SecretBytes) Bytes() []byte { return bytes.Clone(s.value) }
+
+type storedSecret struct {
+	value    SecretBytes
+	metadata *SecretMetadata
+}
 
 type podEntry struct {
 	identity  string
 	policy    *EgressPolicy
-	secrets   map[string]Secret
+	secrets   map[string]storedSecret
 	bound     bool
 	revision  string
 	updatedAt time.Time
@@ -186,9 +191,16 @@ func (s *BindingStore) loadFromDisk() error {
 			s.dropEntry(podUID, path, "missing policy")
 			continue
 		}
-		entry := &podEntry{identity: stored.GetIdentity(), policy: pol, bound: stored.GetBound(), revision: stored.GetRevision(), updatedAt: time.Now(), secrets: make(map[string]Secret, len(stored.GetSecrets()))}
+		entry := &podEntry{identity: stored.GetIdentity(), policy: pol, bound: stored.GetBound(), revision: stored.GetRevision(), updatedAt: time.Now(), secrets: make(map[string]storedSecret, len(stored.GetSecrets()))}
 		for k, v := range stored.GetSecrets() {
-			entry.secrets[k] = Secret{value: bytes.Clone(v)}
+			var meta *SecretMetadata
+			if v.GetMetadata() != nil {
+				meta = proto.Clone(v.GetMetadata()).(*SecretMetadata)
+			}
+			entry.secrets[k] = storedSecret{
+				value:    SecretBytes{value: bytes.Clone(v.GetValue())},
+				metadata: meta,
+			}
 		}
 		s.pods[podUID] = entry
 	}
@@ -211,9 +223,12 @@ func (s *BindingStore) saveLocked(podUID string, entry *podEntry) error {
 		Revision: entry.revision,
 	}
 	if len(entry.secrets) > 0 {
-		stored.Secrets = make(map[string][]byte, len(entry.secrets))
+		stored.Secrets = make(map[string]*Secret, len(entry.secrets))
 		for k, v := range entry.secrets {
-			stored.Secrets[k] = v.Bytes()
+			stored.Secrets[k] = &Secret{
+				Value:    v.value.Bytes(),
+				Metadata: v.metadata,
+			}
 		}
 	}
 	data, err := proto.Marshal(stored)
@@ -271,7 +286,7 @@ func (s *BindingStore) Bind(ctx context.Context, req *PodPolicy) (*BindResponse,
 	if entry != nil {
 		newEntry.secrets = entry.secrets
 	} else {
-		newEntry.secrets = make(map[string]Secret)
+		newEntry.secrets = make(map[string]storedSecret)
 	}
 	if err := s.saveLocked(req.GetPodUid(), newEntry); err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to persist binding: %v", err)
@@ -289,15 +304,25 @@ func (s *BindingStore) Bind(ctx context.Context, req *PodPolicy) (*BindResponse,
 
 // InjectSecrets replaces the whole set of named secrets for the pod UID.
 // The request message is never logged, and secret bytes are copied into the
-// store's own Secret type whose formatting never reveals the values.
+// store's own SecretBytes type whose formatting never reveals the values.
 func (s *BindingStore) InjectSecrets(ctx context.Context, req *PodSecrets) (*InjectSecretsResponse, error) {
 	if req == nil || req.GetPodUid() == "" {
 		return nil, status.Error(codes.InvalidArgument, "pod_uid cannot be empty")
 	}
 
-	newSecrets := make(map[string]Secret, len(req.GetSecrets()))
+	newSecrets := make(map[string]storedSecret, len(req.GetSecrets()))
 	for k, v := range req.GetSecrets() {
-		newSecrets[k] = Secret{value: bytes.Clone(v)}
+		if v == nil {
+			return nil, status.Errorf(codes.InvalidArgument, "secret %q cannot be nil", k)
+		}
+		var meta *SecretMetadata
+		if v.GetMetadata() != nil {
+			meta = proto.Clone(v.GetMetadata()).(*SecretMetadata)
+		}
+		newSecrets[k] = storedSecret{
+			value:    SecretBytes{value: bytes.Clone(v.GetValue())},
+			metadata: meta,
+		}
 	}
 
 	s.mu.Lock()
@@ -413,6 +438,21 @@ func (s *BindingStore) DropAbsent(activeUIDs []string) {
 	}
 }
 
+func cloneSecretMetadata(secrets map[string]storedSecret) map[string]*SecretMetadata {
+	if len(secrets) == 0 {
+		return nil
+	}
+	out := make(map[string]*SecretMetadata, len(secrets))
+	for k, v := range secrets {
+		if v.metadata != nil {
+			out[k] = proto.Clone(v.metadata).(*SecretMetadata)
+		} else {
+			out[k] = &SecretMetadata{}
+		}
+	}
+	return out
+}
+
 // Get retrieves the current binding and status of a pod.
 func (s *BindingStore) Get(ctx context.Context, req *GetRequest) (*GetResponse, error) {
 	if req == nil || req.GetPodUid() == "" {
@@ -423,8 +463,15 @@ func (s *BindingStore) Get(ctx context.Context, req *GetRequest) (*GetResponse, 
 	defer s.mu.RUnlock()
 
 	entry, ok := s.pods[req.GetPodUid()]
-	if !ok || !entry.bound {
+	if !ok {
 		return &GetResponse{PodUid: req.GetPodUid(), Bound: false}, nil
+	}
+	if !entry.bound {
+		return &GetResponse{
+			PodUid:         req.GetPodUid(),
+			Bound:          false,
+			SecretMetadata: cloneSecretMetadata(entry.secrets),
+		}, nil
 	}
 
 	accStatus, missing := s.acceptanceLocked(req.GetPodUid())
@@ -436,6 +483,7 @@ func (s *BindingStore) Get(ctx context.Context, req *GetRequest) (*GetResponse, 
 		Status:         accStatus,
 		MissingSecrets: missing,
 		Revision:       entry.revision,
+		SecretMetadata: cloneSecretMetadata(entry.secrets),
 	}, nil
 }
 
@@ -453,19 +501,19 @@ func (s *BindingStore) Policy(podUID string) *EgressPolicy {
 }
 
 // ResolveSecret resolves a named secret for the given pod UID.
-func (s *BindingStore) ResolveSecret(podUID, name string) (Secret, bool) {
+func (s *BindingStore) ResolveSecret(podUID, name string) (SecretBytes, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	entry, ok := s.pods[podUID]
 	if !ok {
-		return Secret{}, false
+		return SecretBytes{}, false
 	}
 	sec, ok := entry.secrets[name]
 	if !ok {
-		return Secret{}, false
+		return SecretBytes{}, false
 	}
-	return sec, true
+	return sec.value, true
 }
 
 // Acceptance reports the acceptance status of a pod UID and any missing secret names.

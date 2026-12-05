@@ -121,8 +121,8 @@ func TestEgressHandler_MatchingRequestReplacesPlaceholder(t *testing.T) {
 
 	_, err = store.InjectSecrets(t.Context(), &portalsv1.PodSecrets{
 		PodUid: podUID,
-		Secrets: map[string][]byte{
-			"github-token": []byte("ghp_realSecretToken123"),
+		Secrets: map[string]*portalsv1.Secret{
+			"github-token": {Value: []byte("ghp_realSecretToken123")},
 		},
 	})
 	if err != nil {
@@ -213,8 +213,8 @@ func TestEgressHandler_RequestWithoutPlaceholderForwardedWithoutOne(t *testing.T
 
 	_, err = store.InjectSecrets(t.Context(), &portalsv1.PodSecrets{
 		PodUid: podUID,
-		Secrets: map[string][]byte{
-			"my-token": []byte("super-secret"),
+		Secrets: map[string]*portalsv1.Secret{
+			"my-token": {Value: []byte("super-secret")},
 		},
 	})
 	if err != nil {
@@ -575,13 +575,13 @@ func TestEgressHandler_SecretsIsolatedBetweenPods(t *testing.T) {
 
 	if _, err := store.InjectSecrets(t.Context(), &portalsv1.PodSecrets{
 		PodUid:  podAUID,
-		Secrets: map[string][]byte{"api-key": []byte("secret-token-A")},
+		Secrets: map[string]*portalsv1.Secret{"api-key": {Value: []byte("secret-token-A")}},
 	}); err != nil {
 		t.Fatalf("InjectSecrets pod A failed: %v", err)
 	}
 	if _, err := store.InjectSecrets(t.Context(), &portalsv1.PodSecrets{
 		PodUid:  podBUID,
-		Secrets: map[string][]byte{"api-key": []byte("secret-token-B")},
+		Secrets: map[string]*portalsv1.Secret{"api-key": {Value: []byte("secret-token-B")}},
 	}); err != nil {
 		t.Fatalf("InjectSecrets pod B failed: %v", err)
 	}
@@ -617,7 +617,7 @@ func TestEgressHandler_SecretsIsolatedBetweenPods(t *testing.T) {
 	// If pod A's secret is removed via empty inject, pod A must not receive pod B's secret
 	if _, err := store.InjectSecrets(t.Context(), &portalsv1.PodSecrets{
 		PodUid:  podAUID,
-		Secrets: map[string][]byte{},
+		Secrets: map[string]*portalsv1.Secret{},
 	}); err != nil {
 		t.Fatalf("InjectSecrets pod A empty failed: %v", err)
 	}
@@ -679,8 +679,8 @@ func TestEgressHandler_HTTPSMatchingRequest(t *testing.T) {
 
 	_, err = store.InjectSecrets(t.Context(), &portalsv1.PodSecrets{
 		PodUid: podUID,
-		Secrets: map[string][]byte{
-			"tls-token": []byte("secureTokenSecret"),
+		Secrets: map[string]*portalsv1.Secret{
+			"tls-token": {Value: []byte("secureTokenSecret")},
 		},
 	})
 	if err != nil {
@@ -2591,7 +2591,7 @@ func TestEgressHandler_BackendURLForwarding(t *testing.T) {
 		}
 		if _, err := store.InjectSecrets(t.Context(), &portalsv1.PodSecrets{
 			PodUid:  podUID,
-			Secrets: map[string][]byte{"mirror-token": []byte("real-mirror-secret")},
+			Secrets: map[string]*portalsv1.Secret{"mirror-token": {Value: []byte("real-mirror-secret")}},
 		}); err != nil {
 			t.Fatalf("InjectSecrets failed: %v", err)
 		}
@@ -2699,7 +2699,7 @@ func TestEgressHandler_BackendURLForwarding(t *testing.T) {
 		}
 		if _, err := store.InjectSecrets(t.Context(), &portalsv1.PodSecrets{
 			PodUid:  podUID,
-			Secrets: map[string][]byte{"goproxy-token": []byte("cache-auth-secret")},
+			Secrets: map[string]*portalsv1.Secret{"goproxy-token": {Value: []byte("cache-auth-secret")}},
 		}); err != nil {
 			t.Fatalf("InjectSecrets failed: %v", err)
 		}

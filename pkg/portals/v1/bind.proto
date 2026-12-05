@@ -18,6 +18,7 @@ package portals.v1;
 
 option go_package = "github.com/gke-labs/service-portals/pkg/portals/v1;portalsv1";
 
+import "google/protobuf/timestamp.proto";
 import "pkg/portals/v1/egress.proto";
 
 // PodBindService manages the dynamic binding of sandbox pods to user identities,
@@ -87,7 +88,28 @@ message PodPolicy {
   string revision = 5;
 }
 
-// PodSecrets defines named secret token bytes for a sandbox pod, keyed by pod UID.
+// SecretMetadata holds optional non-sensitive metadata associated with a secret.
+message SecretMetadata {
+  // Optional expiration time of the secret (e.g. for short-lived OAuth2 tokens).
+  google.protobuf.Timestamp expires_at = 1;
+
+  // Optional opaque client-defined key-value annotations.
+  map<string, string> annotations = 2;
+}
+
+// Secret holds raw secret bytes together with optional non-sensitive metadata.
+// Note: protobuf-go does not honour debug_redact in String() or prototext, so
+// this message must never be logged or passed to a logger as a value; Format
+// only covers fmt verbs.
+message Secret {
+  // Raw secret bytes.
+  bytes value = 1 [debug_redact = true];
+
+  // Optional non-sensitive metadata associated with this secret.
+  SecretMetadata metadata = 2;
+}
+
+// PodSecrets defines named secrets for a sandbox pod, keyed by pod UID.
 // Supplying secrets replaces the pod's whole set of secrets rather than merging.
 // Note: protobuf-go does not honour debug_redact in String() or prototext, so this
 // message must never be logged or passed to a logger as a value; Format only
@@ -97,9 +119,9 @@ message PodSecrets {
   // Set by the client.
   string pod_uid = 1;
 
-  // Map of secret name to raw secret bytes.
+  // Map of secret name to secret value and optional metadata.
   // Set by the client.
-  map<string, bytes> secrets = 2 [debug_redact = true];
+  map<string, Secret> secrets = 2 [debug_redact = true];
 
   // If true, the call waits until the node has accepted the secrets and pod policy,
   // or until the wait times out or is refused.
@@ -118,8 +140,8 @@ message BindRequest {
   // Egress policy defining permitted outbound network destinations and credential swaps.
   EgressPolicy policy = 2;
 
-  // Map of secret name to raw secret bytes.
-  map<string, bytes> secrets = 3 [debug_redact = true];
+  // Map of secret name to secret value and optional metadata.
+  map<string, Secret> secrets = 3 [debug_redact = true];
 
   // If true, wait until the node accepts the policy and all referenced secrets.
   bool wait = 4;
@@ -254,6 +276,10 @@ message GetResponse {
 
   // Opaque client-set policy revision string of the bound policy.
   string revision = 12;
+
+  // Non-sensitive metadata for each secret currently stored for the pod, keyed by secret name.
+  // Secret bytes are never returned.
+  map<string, SecretMetadata> secret_metadata = 13;
 }
 
 // NodeMessage is sent by a node agent to the controller over the node stream.
@@ -393,8 +419,8 @@ message StoredBinding {
   // Egress policy defining permitted outbound network destinations and credential swaps.
   EgressPolicy policy = 3;
 
-  // Map of secret name to raw secret bytes.
-  map<string, bytes> secrets = 4 [debug_redact = true];
+  // Map of secret name to secret value and optional metadata.
+  map<string, Secret> secrets = 4 [debug_redact = true];
 
   // Indicates whether a binding entry exists for the pod.
   bool bound = 5;

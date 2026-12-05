@@ -57,7 +57,7 @@ func BindAndReleaseSandbox(
 	tokenPath string,
 	podUID string,
 	policy *portalsv1.EgressPolicy,
-	secrets map[string][]byte,
+	secrets map[string]*portalsv1.Secret,
 	releaseSandbox func(),
 ) error {
 	c, err := client.New(client.Options{
@@ -122,8 +122,8 @@ func ExamplePodBindServiceClient() {
 		},
 	}
 
-	secrets := map[string][]byte{
-		"github-token": []byte("example-ephemeral-token-for-sandbox"),
+	secrets := map[string]*portalsv1.Secret{
+		"github-token": {Value: []byte("example-ephemeral-token-for-sandbox")},
 	}
 
 	releaseSandbox := func() {
@@ -349,8 +349,8 @@ func TestBindAndReleaseSandbox(t *testing.T) {
 			},
 		},
 	}
-	secrets := map[string][]byte{
-		"github-token": []byte("test-ephemeral-secret-token"),
+	secrets := map[string]*portalsv1.Secret{
+		"github-token": {Value: []byte("test-ephemeral-secret-token")},
 	}
 
 	released := false
