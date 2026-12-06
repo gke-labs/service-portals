@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -385,4 +386,87 @@ func TestForwardUpgradeUnwrapsWrappedTransports(t *testing.T) {
 	if got != "echo:ping\n" {
 		t.Fatalf("got %q, want %q", got, "echo:ping\n")
 	}
+}
+
+func TestForwardUpgradeAllowlist(t *testing.T) {
+	var upstreamHits atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		upgrade := r.Header.Get("Upgrade")
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n", upgrade)
+		_ = brw.Flush()
+	}))
+	defer backend.Close()
+	backendURL, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+
+	p := &HTTPProxy{TargetURL: backendURL, Transport: backend.Client().Transport}
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+
+	tests := []struct {
+		name       string
+		upgrade    string
+		wantStatus int
+		wantHits   int32
+	}{
+		{name: "websocket", upgrade: "websocket", wantStatus: http.StatusSwitchingProtocols, wantHits: 1},
+		{name: "WebSocket mixed case", upgrade: "WebSocket", wantStatus: http.StatusSwitchingProtocols, wantHits: 1},
+		{name: "SPDY/3.1", upgrade: "SPDY/3.1", wantStatus: http.StatusSwitchingProtocols, wantHits: 1},
+		{name: "spdy/3.1 lowercase", upgrade: "spdy/3.1", wantStatus: http.StatusSwitchingProtocols, wantHits: 1},
+		{name: "h2c rejected", upgrade: "h2c", wantStatus: http.StatusForbidden, wantHits: 0},
+		{name: "TLS/1.2 rejected", upgrade: "TLS/1.2", wantStatus: http.StatusForbidden, wantHits: 0},
+		{name: "unknown token rejected", upgrade: "custom/1.0", wantStatus: http.StatusForbidden, wantHits: 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			upstreamHits.Store(0)
+			conn, err := net.Dial("tcp", proxySrv.Listener.Addr().String())
+			if err != nil {
+				t.Fatalf("net.Dial: %v", err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+			rawReq := fmt.Sprintf("GET /stream HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n", tc.upgrade)
+			if _, err := io.WriteString(conn, rawReq); err != nil {
+				t.Fatalf("write request: %v", err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+			if err != nil {
+				t.Fatalf("ReadResponse: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+			if got := upstreamHits.Load(); got != tc.wantHits {
+				t.Errorf("upstream hits = %d, want %d", got, tc.wantHits)
+			}
+		})
+	}
+
+	t.Run("non-printable ASCII rejected with 400", func(t *testing.T) {
+		upstreamHits.Store(0)
+		req := httptest.NewRequest(http.MethodGet, backend.URL+"/stream", nil)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket\x7f")
+		rec := httptest.NewRecorder()
+		Forward(rec, req, backend.Client().Transport)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+		}
+		if got := upstreamHits.Load(); got != 0 {
+			t.Errorf("upstream hits = %d, want 0", got)
+		}
+	})
 }

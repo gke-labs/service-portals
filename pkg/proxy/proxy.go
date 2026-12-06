@@ -114,7 +114,8 @@ func (p *HTTPProxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 // Forward sends req via transport and writes the upstream response to w.
 // It removes RFC 7230 hop-by-hop headers from both the request and response,
 // strips X-Forwarded-For, copies trailers, streams the body, and tunnels
-// HTTP 101 Switching Protocols upgrades (such as WebSocket and SPDY/3.1).
+// HTTP 101 Switching Protocols upgrades for allowlisted protocols (WebSocket
+// and SPDY/3.1).
 func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripper) {
 	if transport == nil {
 		transport = http.DefaultTransport
@@ -124,6 +125,11 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 	if !isASCIIPrint(reqUpType) {
 		log.Printf("Proxy error: invalid upgrade protocol %q", reqUpType)
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if reqUpType != "" && !isAllowedUpgradeProtocol(reqUpType) {
+		log.Printf("Proxy error: upgrade protocol %q not allowed", reqUpType)
+		http.Error(w, "upgrade protocol not allowed", http.StatusForbidden)
 		return
 	}
 
@@ -215,6 +221,42 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 }
 
 var errUpgradeCopyDone = errors.New("hijacked connection copy complete")
+
+// allowedUpgradeProtocols lists the HTTP 101 Switching Protocols upgrade tokens
+// that Forward is permitted to raw-tunnel (matched case-insensitively).
+//
+// Only protocols whose upgraded stream stays permanently bound to the single
+// handshake URL/subresource and carries no new HTTP requests, Host/:authority
+// headers, or URLs are safe to raw-tunnel past EgressHandler:
+//   - "websocket" (RFC 6455): message framing bound to the handshake URL.
+//   - "SPDY/3.1": Kubernetes exec/attach/port-forward subresource stream
+//     multiplexer bound to the single handshake subresource.
+//
+// All other Upgrade protocols are rejected fail-closed with 403 Forbidden:
+//   - "h2c" (RFC 7540) lets clients send new HTTP/2 requests with arbitrary
+//     :authority headers and URLs inside the raw tunnel, bypassing EgressHandler
+//     hostname allowlists for co-hosted virtual hosts on the same upstream IP:port.
+//   - "TLS/*" (RFC 2817) negotiates an opaque TLS session inside the tunnel
+//     where clients can send requests for arbitrary hosts without proxy inspection.
+//   - Arbitrary unknown protocols cannot be proven free of host/request switching.
+//
+// If h2c (or another HTTP-multiplexing protocol) is ever needed in the future,
+// terminate HTTP/2 in Go's http.Server via Protocols.SetUnencryptedHTTP2(true)
+// so EgressHandler.ServeHTTP still evaluates every inner request, rather than
+// raw-tunneling a 101 Switching Protocols upgrade.
+var allowedUpgradeProtocols = []string{
+	"websocket",
+	"SPDY/3.1",
+}
+
+func isAllowedUpgradeProtocol(proto string) bool {
+	for _, allowed := range allowedUpgradeProtocols {
+		if strings.EqualFold(proto, allowed) {
+			return true
+		}
+	}
+	return false
+}
 
 func upgradeType(h http.Header) string {
 	if !httpguts.HeaderValuesContainsToken(h["Connection"], "Upgrade") {
