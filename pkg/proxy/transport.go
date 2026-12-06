@@ -30,7 +30,25 @@ import (
 	"time"
 
 	"github.com/gke-labs/service-portals/pkg/cache"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
+
+type otelTransport struct {
+	http.RoundTripper
+	base http.RoundTripper
+}
+
+// NewOTelTransport wraps base with OpenTelemetry instrumentation while retaining
+// access to base so HTTP 101 upgrades can clone an HTTP/1.1 transport.
+func NewOTelTransport(base http.RoundTripper) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &otelTransport{
+		RoundTripper: otelhttp.NewTransport(base),
+		base:         base,
+	}
+}
 
 // NewUpstreamTransport creates an http.RoundTripper suitable for upstream requests.
 // If caDir is empty, it returns http.DefaultTransport without accessing the filesystem.
@@ -151,8 +169,8 @@ func NewCachingTransport(c cache.Cache, t http.RoundTripper, defaultTTL time.Dur
 
 // RoundTrip implements the http.RoundTripper interface.
 func (c *CachingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Only cache GET requests
-	if req.Method != http.MethodGet {
+	// Only cache non-upgrade GET requests
+	if req.Method != http.MethodGet || upgradeType(req.Header) != "" {
 		return c.Transport.RoundTrip(req)
 	}
 

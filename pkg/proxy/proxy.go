@@ -15,6 +15,7 @@
 package proxy
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"io"
@@ -24,8 +25,9 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"golang.org/x/net/http/httpguts"
 )
 
 type HTTPProxy struct {
@@ -47,7 +49,7 @@ func NewHTTPProxy(targetURL *url.URL, authToken, authHeader string, caCertPath, 
 	}
 
 	if os.Getenv("OTEL_INSTRUMENTATION_ENABLED") == "true" {
-		p.Transport = otelhttp.NewTransport(p.Transport)
+		p.Transport = NewOTelTransport(p.Transport)
 	}
 
 	if caCertPath != "" && caKeyPath != "" {
@@ -111,15 +113,36 @@ func (p *HTTPProxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 
 // Forward sends req via transport and writes the upstream response to w.
 // It removes RFC 7230 hop-by-hop headers from both the request and response,
-// strips X-Forwarded-For, copies trailers, and streams the body.
+// strips X-Forwarded-For, copies trailers, streams the body, and tunnels
+// HTTP 101 Switching Protocols upgrades (such as WebSocket and SPDY/3.1).
 func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripper) {
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
 
+	reqUpType := upgradeType(req.Header)
+	if !isASCIIPrint(reqUpType) {
+		log.Printf("Proxy error: invalid upgrade protocol %q", reqUpType)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
 	// Remove hop-by-hop headers in request
 	removeHopByHopHeaders(req.Header)
 	req.Header.Del("X-Forwarded-For")
+
+	if reqUpType != "" {
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", reqUpType)
+		// Go's http.Transport only forces HTTP/1.1 for Upgrade: websocket, so
+		// non-WebSocket upgrades (e.g. SPDY/3.1) would otherwise negotiate HTTP/2
+		// and silently drop Connection/Upgrade headers.
+		var cleanup func()
+		transport, cleanup = upgradeRoundTripper(transport)
+		if cleanup != nil {
+			defer cleanup()
+		}
+	}
 
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
@@ -127,6 +150,12 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
+
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		handleUpgradeResponse(w, req, resp, reqUpType)
+		return
+	}
+
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
 			log.Printf("Error closing response body: %v", err)
@@ -185,9 +214,131 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 	log.Printf("Proxied %s %s -> %s", req.Method, req.URL, resp.Status)
 }
 
+var errUpgradeCopyDone = errors.New("hijacked connection copy complete")
+
+func upgradeType(h http.Header) string {
+	if !httpguts.HeaderValuesContainsToken(h["Connection"], "Upgrade") {
+		return ""
+	}
+	return h.Get("Upgrade")
+}
+
+func isASCIIPrint(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < ' ' || s[i] > '~' {
+			return false
+		}
+	}
+	return true
+}
+
+func upgradeRoundTripper(transport http.RoundTripper) (http.RoundTripper, func()) {
+	for {
+		if transport == nil {
+			transport = http.DefaultTransport
+		}
+		switch t := transport.(type) {
+		case *CachingTransport:
+			transport = t.Transport
+		case *otelTransport:
+			transport = t.base
+		case *http.Transport:
+			h1 := t.Clone()
+			var p http.Protocols
+			p.SetHTTP1(true)
+			h1.Protocols = &p
+			if h1.TLSClientConfig != nil {
+				h1.TLSClientConfig.NextProtos = nil
+			}
+			h1.DisableKeepAlives = true
+			return h1, h1.CloseIdleConnections
+		default:
+			return transport, nil
+		}
+	}
+}
+
+func handleUpgradeResponse(w http.ResponseWriter, req *http.Request, resp *http.Response, reqUpType string) {
+	resUpType := upgradeType(resp.Header)
+	if reqUpType == "" || !isASCIIPrint(resUpType) || !strings.EqualFold(reqUpType, resUpType) {
+		closeUpgradeConn("upgrade response body", resp.Body)
+		log.Printf("Proxy error: backend switched to protocol %q when %q was requested", resUpType, reqUpType)
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	backConn, ok := resp.Body.(io.ReadWriteCloser)
+	if !ok {
+		closeUpgradeConn("upgrade response body", resp.Body)
+		log.Printf("Proxy error: 101 switching protocols response with non-writable body")
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	conn, brw, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		closeUpgradeConn("upgrade backend connection", backConn)
+		log.Printf("Proxy error: hijack failed on protocol switch: %v", err)
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+
+	closeConns := sync.OnceFunc(func() {
+		closeUpgradeConn("upgrade backend connection", backConn)
+		closeUpgradeConn("upgrade client connection", conn)
+	})
+	stopCancel := context.AfterFunc(req.Context(), closeConns)
+	defer func() {
+		stopCancel()
+		closeConns()
+	}()
+
+	for k, vv := range resp.Header {
+		w.Header()[k] = append(w.Header()[k], vv...)
+	}
+	resp.Header = w.Header()
+	resp.Body = nil
+	if err := resp.Write(brw); err != nil {
+		log.Printf("Proxy error: writing upgrade response: %v", err)
+		return
+	}
+	if err := brw.Flush(); err != nil {
+		log.Printf("Proxy error: flushing upgrade response: %v", err)
+		return
+	}
+
+	var userReader io.Reader = conn
+	if n := brw.Reader.Buffered(); n > 0 {
+		userReader = io.MultiReader(io.LimitReader(brw.Reader, int64(n)), conn)
+	}
+	errc := make(chan error, 2)
+	go copyUpgrade(backConn, userReader, errc)
+	go copyUpgrade(conn, backConn, errc)
+	if err := <-errc; err == nil {
+		<-errc
+	}
+	log.Printf("Proxied upgrade %s %s (%s) -> %s", req.Method, req.URL, reqUpType, resp.Status)
+}
+
+func closeUpgradeConn(label string, c io.Closer) {
+	if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Printf("Error closing %s: %v", label, err)
+	}
+}
+
+func copyUpgrade(dst io.Writer, src io.Reader, errc chan<- error) {
+	if _, err := io.Copy(dst, src); err != nil {
+		errc <- err
+		return
+	}
+	if wc, ok := dst.(interface{ CloseWrite() error }); ok {
+		errc <- wc.CloseWrite()
+		return
+	}
+	errc <- errUpgradeCopyDone
+}
+
 func removeHopByHopHeaders(h http.Header) {
 	// RFC 7230, section 6.1: Connection-specific header fields
-	if c := h.Get("Connection"); c != "" {
+	for _, c := range h["Connection"] {
 		for _, f := range splitAndTrim(c) {
 			h.Del(f)
 		}

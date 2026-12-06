@@ -15,6 +15,7 @@
 package portals
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -2900,4 +2901,173 @@ func TestEgressHandler_BackendURLForwarding(t *testing.T) {
 			t.Errorf("calls exact=%d wildcard=%d, want 1 and 1", exactCalls.Load(), wildcardCalls.Load())
 		}
 	})
+}
+
+func TestEgressHandler_HTTPSUpgradeWithReplaceHeaders(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer real-gcp-token" {
+			http.Error(w, fmt.Sprintf("unexpected Authorization %q", got), http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/api/v1/pods" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("pods-ok"))
+			return
+		}
+		upgrade := r.Header.Get("Upgrade")
+		if !strings.EqualFold(r.Header.Get("Connection"), "Upgrade") || upgrade == "" {
+			http.Error(w, "Upgrade request required", http.StatusBadRequest)
+			return
+		}
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: %s\r\nX-Stream-Proto: %s\r\n\r\n", upgrade, r.Header.Get("X-Stream-Protocol-Version"))
+		_ = brw.Flush()
+		for range 2 {
+			line, err := brw.ReadString('\n')
+			if err != nil {
+				return
+			}
+			_, _ = brw.WriteString("echo:" + line)
+			_ = brw.Flush()
+		}
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	caCertPath, caKeyPath := createTestCA(t)
+	signer, err := proxy.NewCertSigner(caCertPath, caKeyPath)
+	if err != nil {
+		t.Fatalf("NewCertSigner failed: %v", err)
+	}
+	caCertPEM, err := os.ReadFile(caCertPath)
+	if err != nil {
+		t.Fatalf("read CA cert failed: %v", err)
+	}
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(caCertPEM)
+
+	pm, store := newTestEnv(t)
+	podUID := "pod-upgrade"
+	pm.AddOrUpdatePod(&PodInfo{UID: podUID, Namespace: "default", Name: "kubectl", IPs: []string{"127.0.0.1"}})
+	if _, err := store.Bind(t.Context(), &portalsv1.PodPolicy{
+		PodUid: podUID,
+		Policy: &portalsv1.EgressPolicy{
+			Rules: []*portalsv1.EgressRule{{
+				Https: &portalsv1.HttpsRule{
+					Hostnames: []string{"*.us-central1.gke.goog"},
+					Ports:     &portalsv1.Ports{Numbers: []int32{443}},
+					Effects: &portalsv1.HttpRuleEffects{
+						ReplaceHeaders: []*portalsv1.CredentialHeader{{
+							Header:        "Authorization",
+							Prefix:        "Bearer ",
+							CredentialUri: "secret://gcp-token",
+						}},
+					},
+				},
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("Bind failed: %v", err)
+	}
+	if _, err := store.InjectSecrets(t.Context(), &portalsv1.PodSecrets{
+		PodUid:  podUID,
+		Secrets: map[string]*portalsv1.Secret{"gcp-token": {Value: []byte("real-gcp-token")}},
+	}); err != nil {
+		t.Fatalf("InjectSecrets failed: %v", err)
+	}
+
+	upstreamTransport := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
+		},
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		ForceAttemptHTTP2: true,
+	}
+	handler := NewEgressHandler(pm, store, upstreamTransport, signer)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	defer ln.Close()
+	srv := &http.Server{Handler: handler}
+	go func() {
+		_ = srv.Serve(tls.NewListener(ln, &tls.Config{GetCertificate: handler.GetCertificate}))
+	}()
+	defer srv.Close()
+
+	const targetHost = "gke-test.us-central1.gke.goog"
+	t.Run("non-upgrade HTTPS request succeeds", func(t *testing.T) {
+		client := &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, ln.Addr().String())
+			},
+			TLSClientConfig: &tls.Config{RootCAs: caPool},
+		}}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+targetHost+"/api/v1/pods", nil)
+		if err != nil {
+			t.Fatalf("NewRequest failed: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer placeholder")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("HTTPS GET failed: %v", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || string(body) != "pods-ok" {
+			t.Fatalf("got status=%d body=%q, want 200/pods-ok", resp.StatusCode, string(body))
+		}
+	})
+
+	for _, tc := range []struct {
+		name, method, upgrade, streamProto string
+	}{
+		{name: "SPDY/3.1", method: http.MethodPost, upgrade: "SPDY/3.1", streamProto: "portforward.k8s.io"},
+		{name: "websocket", method: http.MethodGet, upgrade: "websocket", streamProto: "v5.channel.k8s.io"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{RootCAs: caPool, ServerName: targetHost})
+			if err != nil {
+				t.Fatalf("tls.Dial failed: %v", err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+			rawReq := fmt.Sprintf("%s /api/v1/namespaces/default/pods/app/exec HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer placeholder\r\nConnection: Upgrade\r\nUpgrade: %s\r\nX-Stream-Protocol-Version: %s\r\n\r\n",
+				tc.method, targetHost, tc.upgrade, tc.streamProto)
+			if _, err := io.WriteString(conn, rawReq); err != nil {
+				t.Fatalf("write upgrade request failed: %v", err)
+			}
+			br := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(br, &http.Request{Method: tc.method})
+			if err != nil {
+				t.Fatalf("ReadResponse failed: %v", err)
+			}
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				t.Fatalf("status = %d, want 101", resp.StatusCode)
+			}
+			if !strings.EqualFold(resp.Header.Get("Upgrade"), tc.upgrade) || resp.Header.Get("X-Stream-Proto") != tc.streamProto {
+				t.Fatalf("unexpected upgrade response headers: %v", resp.Header)
+			}
+			for _, msg := range []string{"frame-one\n", "frame-two\n"} {
+				if _, err := io.WriteString(conn, msg); err != nil {
+					t.Fatalf("write frame failed: %v", err)
+				}
+				got, err := br.ReadString('\n')
+				if err != nil {
+					t.Fatalf("read frame failed: %v", err)
+				}
+				if got != "echo:"+msg {
+					t.Fatalf("got frame %q, want %q", got, "echo:"+msg)
+				}
+			}
+		})
+	}
 }
