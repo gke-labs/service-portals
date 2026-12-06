@@ -16,12 +16,19 @@ package proxy
 
 import (
 	"bufio"
+	"context"
+	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/gke-labs/service-portals/pkg/cache"
 )
 
 func TestRejectConnect(t *testing.T) {
@@ -222,5 +229,160 @@ func TestHostWithoutPort(t *testing.T) {
 				t.Errorf("HostWithoutPort(%q) = %q, want %q", tc.host, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestForwardUpgradeCancelDuringHalfClose(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(brw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\r\nhello\n")
+		_ = brw.Flush()
+	}))
+	defer backend.Close()
+	backendURL, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	defer cancelReq()
+	forwardDone := make(chan struct{})
+
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(forwardDone)
+		outReq := r.Clone(reqCtx)
+		outReq.RequestURI = ""
+		outReq.URL.Scheme = backendURL.Scheme
+		outReq.URL.Host = backendURL.Host
+		outReq.Host = backendURL.Host
+		Forward(w, outReq, backend.Client().Transport)
+	}))
+	defer proxySrv.Close()
+
+	conn, err := net.Dial("tcp", proxySrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("net.Dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	rawReq := "POST /exec HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\r\n"
+	if _, err := io.WriteString(conn, rawReq); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+
+	// Read until EOF so we know backend closed and proxy half-closed conn via CloseWrite.
+	data, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(data) != "hello\n" {
+		t.Fatalf("body = %q, want %q", string(data), "hello\n")
+	}
+
+	// Client keeps its write half open; canceling reqCtx must unblock Forward.
+	cancelReq()
+	select {
+	case <-forwardDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Forward hung after request context cancellation during half-close")
+	}
+}
+
+func TestForwardUpgradeUnwrapsWrappedTransports(t *testing.T) {
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ping" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("pong"))
+			return
+		}
+		upgrade := r.Header.Get("Upgrade")
+		if !strings.EqualFold(r.Header.Get("Connection"), "Upgrade") || upgrade == "" {
+			http.Error(w, "Upgrade request required", http.StatusBadRequest)
+			return
+		}
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n", upgrade)
+		_ = brw.Flush()
+		line, err := brw.ReadString('\n')
+		if err != nil {
+			return
+		}
+		_, _ = brw.WriteString("echo:" + line)
+		_ = brw.Flush()
+	}))
+	backend.EnableHTTP2 = true
+	backend.StartTLS()
+	defer backend.Close()
+	backendURL, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+
+	baseTransport := &http.Transport{
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2", "http/1.1"}},
+		ForceAttemptHTTP2: true,
+	}
+	wrapped := NewCachingTransport(cache.NewInMemoryCache(0), NewOTelTransport(baseTransport), time.Minute)
+	p := &HTTPProxy{TargetURL: backendURL, Transport: wrapped}
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+
+	// Warm HTTP/2 connection first.
+	resp, err := proxySrv.Client().Get(proxySrv.URL + "/ping")
+	if err != nil {
+		t.Fatalf("GET /ping: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /ping status = %d, want 200", resp.StatusCode)
+	}
+
+	conn, err := net.Dial("tcp", proxySrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("net.Dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	rawReq := "POST /exec HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\r\n"
+	if _, err := io.WriteString(conn, rawReq); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	upResp, err := http.ReadResponse(br, &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	if upResp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want 101", upResp.StatusCode)
+	}
+	if _, err := io.WriteString(conn, "ping\n"); err != nil {
+		t.Fatalf("write frame: %v", err)
+	}
+	got, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read frame: %v", err)
+	}
+	if got != "echo:ping\n" {
+		t.Fatalf("got %q, want %q", got, "echo:ping\n")
 	}
 }

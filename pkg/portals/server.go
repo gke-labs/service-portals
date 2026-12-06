@@ -431,7 +431,7 @@ func Run(ctx context.Context, config Config) error {
 			return fmt.Errorf("failed to configure upstream transport: %w", err)
 		}
 		if os.Getenv("OTEL_INSTRUMENTATION_ENABLED") == "true" {
-			transport = otelhttp.NewTransport(transport)
+			transport = proxy.NewOTelTransport(transport)
 		}
 
 		var signer *proxy.CertSigner
