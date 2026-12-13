@@ -83,6 +83,7 @@ type flight struct {
 type Handler struct {
 	cfg          Config
 	client       *http.Client
+	handler      http.Handler
 	now          func() time.Time
 	fetchTimeout time.Duration
 
@@ -106,25 +107,22 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if cfg.DefaultTTL < 0 || cfg.MaxObjectBytes < 0 {
 		return nil, fmt.Errorf("default TTL (%v) and max object bytes (%d) must be non-negative", cfg.DefaultTTL, cfg.MaxObjectBytes)
 	}
-	return &Handler{
+	h := &Handler{
 		cfg:          cfg,
 		client:       pullthrough.NewClient(cfg.Client),
 		now:          time.Now,
 		fetchTimeout: defaultFetchTimeout,
 		inflight:     make(map[string]*flight),
-	}, nil
+	}
+	h.handler = cfg.AllowedHosts.ReadOnlyMiddleware(http.HandlerFunc(h.serveAllowed))
+	return h, nil
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !h.cfg.AllowedHosts.Allowed(r.Host) {
-		http.Error(w, "host not allowed", http.StatusForbidden)
-		return
-	}
+	h.handler.ServeHTTP(w, r)
+}
+
+func (h *Handler) serveAllowed(w http.ResponseWriter, r *http.Request) {
 	scheme := h.cfg.UpstreamScheme
 	if h.cfg.PlainHTTPHosts != nil && h.cfg.PlainHTTPHosts.Allowed(r.Host) {
 		scheme = "http"

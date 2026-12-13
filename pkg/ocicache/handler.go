@@ -85,7 +85,7 @@ type flight struct {
 
 // Handler is a read-only OCI Distribution Spec pull-through cache handler.
 type Handler struct {
-	allowedHosts   *pullthrough.Allowlist
+	handler        http.Handler
 	cache          *diskcache.Cache
 	tagTTL         time.Duration
 	upstreamScheme string
@@ -112,8 +112,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if cfg.TagTTL < 0 {
 		return nil, fmt.Errorf("tag TTL must be non-negative, got %v", cfg.TagTTL)
 	}
-	return &Handler{
-		allowedHosts:   cfg.AllowedHosts,
+	h := &Handler{
 		cache:          cfg.Cache,
 		tagTTL:         cfg.TagTTL,
 		upstreamScheme: cfg.UpstreamScheme,
@@ -121,21 +120,17 @@ func NewHandler(cfg Config) (*Handler, error) {
 		now:            time.Now,
 		fetchTimeout:   defaultFetchTimeout,
 		inflight:       make(map[string]*flight),
-	}, nil
+	}
+	h.handler = cfg.AllowedHosts.ReadOnlyMiddleware(http.HandlerFunc(h.serveAllowed))
+	return h, nil
 }
 
 // ServeHTTP handles read-only OCI registry requests forwarded with their original Host header.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !h.allowedHosts.Allowed(r.Host) {
-		http.Error(w, "host not allowed", http.StatusForbidden)
-		return
-	}
+	h.handler.ServeHTTP(w, r)
+}
 
+func (h *Handler) serveAllowed(w http.ResponseWriter, r *http.Request) {
 	host, path := strings.ToLower(r.Host), r.URL.EscapedPath()
 	kind, digest := routePassthrough, ""
 	if r.URL.RawQuery == "" {

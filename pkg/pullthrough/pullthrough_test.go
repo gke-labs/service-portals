@@ -131,6 +131,66 @@ func TestAllowlistMatching(t *testing.T) {
 	}
 }
 
+func TestAllowlistReadOnlyMiddleware(t *testing.T) {
+	allowed, err := ParseAllowlist([]string{"allowed.example.com"})
+	if err != nil {
+		t.Fatalf("ParseAllowlist: %v", err)
+	}
+	empty, err := ParseAllowlist(nil)
+	if err != nil {
+		t.Fatalf("ParseAllowlist(nil): %v", err)
+	}
+
+	calls := 0
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// Nil and empty allowlists are fail-closed on GET and still enforce 405 on writes.
+	for _, a := range []*Allowlist{nil, {}, empty} {
+		rec := httptest.NewRecorder()
+		a.ReadOnlyMiddleware(next).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://allowed.example.com/", nil))
+		if rec.Code != http.StatusForbidden || calls != 0 {
+			t.Fatalf("empty/nil GET: code=%d calls=%d, want 403/0", rec.Code, calls)
+		}
+		rec = httptest.NewRecorder()
+		a.ReadOnlyMiddleware(next).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://allowed.example.com/", nil))
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" || calls != 0 {
+			t.Fatalf("empty/nil POST: code=%d allow=%q calls=%d", rec.Code, rec.Header().Get("Allow"), calls)
+		}
+	}
+
+	h := allowed.ReadOnlyMiddleware(next)
+	// Non-GET/HEAD rejected with 405 and Allow header.
+	for _, m := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(m, "http://allowed.example.com/", nil))
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" || calls != 0 {
+			t.Fatalf("%s: code=%d allow=%q calls=%d", m, rec.Code, rec.Header().Get("Allow"), calls)
+		}
+	}
+
+	// Disallowed host rejected with 403.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://evil.example.com/", nil))
+	if rec.Code != http.StatusForbidden || calls != 0 {
+		t.Fatalf("disallowed host: code=%d calls=%d", rec.Code, calls)
+	}
+
+	// Allowed host with GET and HEAD passes through.
+	for _, m := range []string{http.MethodGet, http.MethodHead} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(m, "http://allowed.example.com/ok", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s allowed host: code=%d, want 200", m, rec.Code)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2", calls)
+	}
+}
+
 func TestClientConfigDefaults(t *testing.T) {
 	var cfg ClientConfig
 	cfg.InitDefaults()

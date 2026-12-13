@@ -95,6 +95,24 @@ func (a *Allowlist) Allowed(host string) bool {
 	return false
 }
 
+// ReadOnlyMiddleware enforces read-only HTTP methods (GET and HEAD, returning
+// 405 with an Allow header) and this fail-closed host allowlist (returning 403)
+// before delegating to next.
+func (a *Allowlist) ReadOnlyMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !a.Allowed(r.Host) {
+			http.Error(w, "host not allowed", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func parseCandidateHost(raw string) (string, bool) {
 	if raw == "" || strings.HasPrefix(raw, "[") {
 		return "", false
