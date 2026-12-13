@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/gke-labs/service-portals/pkg/diskcache"
-	"k8s.io/klog/v2"
 )
 
 const defaultFetchTimeout = 5 * time.Minute
@@ -154,18 +153,7 @@ func ProxyDirect(w http.ResponseWriter, r *http.Request, client *http.Client, ta
 		}
 		return
 	}
-	defer func() {
-		if err := resp.Body.Close(); err != nil {
-			klog.FromContext(r.Context()).Error(err, "closing upstream body")
-		}
-	}()
-	CopyHeaders(w.Header(), resp.Header)
-	w.WriteHeader(resp.StatusCode)
-	if r.Method != http.MethodHead {
-		if _, err := io.Copy(w, resp.Body); err != nil {
-			klog.FromContext(r.Context()).Error(err, "streaming response")
-		}
-	}
+	streamResponse(w, r, resp)
 }
 
 type flight[T any] struct {
