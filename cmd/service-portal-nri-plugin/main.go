@@ -65,13 +65,34 @@ type podNetworkState struct {
 	runtimeClass  string
 }
 
+type syncWork struct {
+	gen  uint64
+	pods []*api.PodSandbox
+	done chan struct{}
+}
+
 type portalPlugin struct {
 	cfg          pluginConfig
 	mu           sync.Mutex
 	pods         map[string]podNetworkState
 	activePods   map[string]portals.PodInfo
+	pendingSync  map[string]struct{}
+	syncGen      uint64
+	syncCh       chan syncWork
+	lastSyncDone chan struct{}
+	podLocks     [64]sync.Mutex
+	proxyMu      sync.Mutex
 	runIptables  func([][]string) error
 	runIp6tables func([][]string) error
+	resolveNet   func(context.Context, *api.PodSandbox) (string, string, string, error)
+}
+
+func (p *portalPlugin) podLock(id string) *sync.Mutex {
+	var h uint32 = 2166136261
+	for i := 0; i < len(id); i++ {
+		h = (h ^ uint32(id[i])) * 16777619
+	}
+	return &p.podLocks[h%uint32(len(p.podLocks))]
 }
 
 func envOrDefault(key, fallback string) string {
@@ -284,7 +305,7 @@ func buildHostCleanupRules(hostIface string) [][]string {
 
 func runNetfilter(bin string, ruleCmds [][]string) error {
 	for _, args := range ruleCmds {
-		cmd := exec.Command(bin, args...)
+		cmd := exec.Command(bin, append([]string{"-w"}, args...)...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			if errors.Is(err, exec.ErrNotFound) {
@@ -422,17 +443,42 @@ func (p *portalPlugin) notifyPodUpdate(ctx context.Context, method, path string,
 	return fmt.Errorf("failed to notify proxy at %s: %w", url, lastErr)
 }
 
-func (p *portalPlugin) syncActivePodsWithProxy(ctx context.Context) {
-	p.mu.Lock()
-	if len(p.activePods) == 0 {
-		p.mu.Unlock()
-		return
+func buildPodInfo(pod *api.PodSandbox, state podNetworkState) portals.PodInfo {
+	ips := pod.Ips
+	if len(ips) == 0 {
+		for _, ip := range []string{state.podIP, state.podIPv6} {
+			if ip != "" {
+				ips = append(ips, ip)
+			}
+		}
 	}
+	return portals.PodInfo{
+		UID: pod.Uid, Namespace: pod.Namespace, Name: pod.Name,
+		IPs: ips, Annotations: pod.Annotations, Labels: pod.Labels,
+	}
+}
+
+func (p *portalPlugin) snapshotActivePods() []portals.PodInfo {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	pods := make([]portals.PodInfo, 0, len(p.activePods))
 	for _, pod := range p.activePods {
 		pods = append(pods, pod)
 	}
-	p.mu.Unlock()
+	return pods
+}
+
+func (p *portalPlugin) syncActivePodsSnapshot(ctx context.Context) error {
+	p.proxyMu.Lock()
+	defer p.proxyMu.Unlock()
+	return p.notifyPodUpdate(ctx, http.MethodPut, "/api/v1/pods", p.snapshotActivePods())
+}
+
+func (p *portalPlugin) syncActivePodsWithProxy(ctx context.Context) {
+	pods := p.snapshotActivePods()
+	if len(pods) == 0 {
+		return
+	}
 
 	client, baseURL, err := newAdminHTTPClient(p.cfg.adminURL)
 	if err != nil {
@@ -458,7 +504,7 @@ func (p *portalPlugin) syncActivePodsWithProxy(ctx context.Context) {
 	}
 
 	if len(existing) < len(pods) {
-		if err := p.notifyPodUpdate(ctx, http.MethodPut, "/api/v1/pods", pods); err != nil {
+		if err := p.syncActivePodsSnapshot(ctx); err != nil {
 			klog.V(2).Infof("reconciliation sync to proxy failed: %v", err)
 		}
 	}
@@ -482,6 +528,29 @@ func (p *portalPlugin) startProxySyncLoop(ctx context.Context) {
 	}()
 }
 
+func (p *portalPlugin) resolvePodNetwork(ctx context.Context, pod *api.PodSandbox) (string, string, string, error) {
+	if p.resolveNet != nil {
+		return p.resolveNet(ctx, pod)
+	}
+	netnsPath, err := p.findNetnsPath(pod)
+	if err != nil {
+		return "", "", "", fmt.Errorf("unable to determine netns path for pod %s: %w", podID(pod), err)
+	}
+	hostIface, _, err := p.findHostInterface(ctx, pod, netnsPath)
+	if err != nil {
+		return "", "", "", fmt.Errorf("unable to find host interface for pod %s: %w", podID(pod), err)
+	}
+	var ips []string
+	if pod != nil {
+		ips = pod.Ips
+	}
+	podIPv4, podIPv6, err := networking.DiscoverPodIPs(ctx, ips, netnsPath)
+	if err != nil {
+		return "", "", "", fmt.Errorf("discover pod IPs for %s: %w", podID(pod), err)
+	}
+	return hostIface, podIPv4, podIPv6, nil
+}
+
 func (p *portalPlugin) configurePod(ctx context.Context, pod *api.PodSandbox) error {
 	log := klog.FromContext(ctx)
 	log.Info("Configuring pod sandbox", "pod", podID(pod), "id", pod.Id)
@@ -491,24 +560,10 @@ func (p *portalPlugin) configurePod(ctx context.Context, pod *api.PodSandbox) er
 		return err
 	}
 
-	netnsPath, err := p.findNetnsPath(pod)
+	hostIface, podIPv4, podIPv6, err := p.resolvePodNetwork(ctx, pod)
 	if err != nil {
-		return fmt.Errorf("unable to determine netns path for pod %s: %w", podID(pod), err)
-	}
-
-	hostIface, _, err := p.findHostInterface(ctx, pod, netnsPath)
-	if err != nil {
-		return fmt.Errorf("unable to find host interface for pod %s: %w", podID(pod), err)
-	}
-
-	var ips []string
-	if pod != nil {
-		ips = pod.Ips
-	}
-	podIPv4, podIPv6, err := networking.DiscoverPodIPs(ctx, ips, netnsPath)
-	if err != nil {
-		log.Error(err, "Failed to discover pod IPs", "pod", podID(pod))
-		return fmt.Errorf("discover pod IPs for %s: %w", podID(pod), err)
+		log.Error(err, "Failed to resolve pod network", "pod", podID(pod))
+		return err
 	}
 	isDualStack := (podIPv6 != "")
 
@@ -524,6 +579,9 @@ func (p *portalPlugin) configurePod(ctx context.Context, pod *api.PodSandbox) er
 	}
 
 	p.mu.Lock()
+	if p.pods == nil {
+		p.pods = make(map[string]podNetworkState)
+	}
 	p.pods[pod.Id] = podNetworkState{
 		hostInterface: hostIface,
 		podIP:         podIPv4,
@@ -538,33 +596,31 @@ func (p *portalPlugin) configurePod(ctx context.Context, pod *api.PodSandbox) er
 }
 
 func (p *portalPlugin) cleanupPod(ctx context.Context, pod *api.PodSandbox) error {
-	log := klog.FromContext(ctx)
 	if pod == nil {
 		return nil
 	}
+	podMu := p.podLock(pod.Id)
+	podMu.Lock()
+	defer podMu.Unlock()
+	return p.cleanupPodLocked(ctx, pod)
+}
+
+func (p *portalPlugin) cleanupPodLocked(ctx context.Context, pod *api.PodSandbox) error {
+	log := klog.FromContext(ctx)
 
 	p.mu.Lock()
+	delete(p.pendingSync, pod.Id)
 	state, found := p.pods[pod.Id]
-	if found {
-		delete(p.pods, pod.Id)
-	}
+	delete(p.pods, pod.Id)
 	delete(p.activePods, pod.Uid)
 	p.mu.Unlock()
 
-	var hostIface string
-	if found {
-		hostIface = state.hostInterface
-	} else {
-		netnsPath, err := p.findNetnsPath(pod)
-		if err != nil {
-			log.Error(err, "Could not resolve netns path during cleanup", "pod", podID(pod))
+	hostIface := state.hostInterface
+	if !found {
+		if iface, _, _, err := p.resolvePodNetwork(ctx, pod); err != nil {
+			log.Error(err, "Could not resolve pod network during cleanup", "pod", podID(pod))
 		} else {
-			iface, _, err := p.findHostInterface(ctx, pod, netnsPath)
-			if err != nil {
-				log.Error(err, "Could not find host interface during cleanup", "pod", podID(pod))
-			} else {
-				hostIface = iface
-			}
+			hostIface = iface
 		}
 	}
 
@@ -576,7 +632,10 @@ func (p *portalPlugin) cleanupPod(ctx context.Context, pod *api.PodSandbox) erro
 	}
 
 	if pod.Uid != "" {
-		if err := p.notifyPodUpdate(ctx, http.MethodDelete, "/api/v1/pods/"+pod.Uid, nil); err != nil {
+		p.proxyMu.Lock()
+		err := p.notifyPodUpdate(ctx, http.MethodDelete, "/api/v1/pods/"+pod.Uid, nil)
+		p.proxyMu.Unlock()
+		if err != nil {
 			log.Error(err, "Failed to unregister pod with proxy", "pod", podID(pod))
 			return fmt.Errorf("unregister pod %s with proxy: %w", podID(pod), err)
 		}
@@ -599,68 +658,132 @@ func (p *portalPlugin) RemovePodSandbox(ctx context.Context, pod *api.PodSandbox
 	return p.cleanupPod(ctx, pod)
 }
 
+func (p *portalPlugin) startReconcileLoop(ctx context.Context) {
+	p.mu.Lock()
+	if p.syncCh == nil {
+		p.syncCh = make(chan syncWork, 1)
+	}
+	ch := p.syncCh
+	p.mu.Unlock()
+
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case work := <-ch:
+				p.reconcilePods(ctx, work.gen, work.pods)
+				close(work.done)
+			}
+		}
+	}()
+}
+
+func (p *portalPlugin) isSyncGenCurrent(gen uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.syncGen == gen
+}
+
 func (p *portalPlugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
 	log := klog.FromContext(ctx)
 	log.Info("Synchronize called", "pods", len(pods), "containers", len(containers))
 
-	var syncErrors []error
-	var syncedPods []portals.PodInfo
-
+	// Reconcile existing sandboxes asynchronously via the single background worker
+	// so Synchronize never exceeds containerd's 2s NRI plugin request timeout.
 	p.mu.Lock()
-	p.activePods = make(map[string]portals.PodInfo)
-	p.mu.Unlock()
+	defer p.mu.Unlock()
 
+	p.syncGen++
+	p.activePods = make(map[string]portals.PodInfo)
+	p.pendingSync = make(map[string]struct{})
+	var matched []*api.PodSandbox
 	for _, pod := range pods {
 		if !p.matchesPod(pod) {
 			continue
 		}
-		log.Info("Synchronizing existing intercepted pod sandbox", "pod", podID(pod), "id", pod.Id)
-		if err := p.configurePod(ctx, pod); err != nil {
-			log.Error(err, "Error synchronizing rules for pod", "pod", podID(pod))
-			syncErrors = append(syncErrors, fmt.Errorf("pod %s: %w", podID(pod), err))
-		} else {
-			p.mu.Lock()
-			state := p.pods[pod.Id]
-			p.mu.Unlock()
-
-			var ips []string
-			if len(pod.Ips) > 0 {
-				ips = pod.Ips
-			} else {
-				if state.podIP != "" {
-					ips = append(ips, state.podIP)
-				}
-				if state.podIPv6 != "" {
-					ips = append(ips, state.podIPv6)
-				}
-			}
-			info := portals.PodInfo{
-				UID:         pod.Uid,
-				Namespace:   pod.Namespace,
-				Name:        pod.Name,
-				IPs:         ips,
-				Annotations: pod.Annotations,
-				Labels:      pod.Labels,
-			}
-			syncedPods = append(syncedPods, info)
-
-			p.mu.Lock()
-			p.activePods[pod.Uid] = info
-			p.mu.Unlock()
+		matched = append(matched, pod)
+		p.pendingSync[pod.Id] = struct{}{}
+		if pod.Uid != "" && len(pod.Ips) > 0 && p.validateRuntime(pod) == nil {
+			p.activePods[pod.Uid] = buildPodInfo(pod, podNetworkState{})
 		}
 	}
-
-	if len(syncedPods) > 0 {
-		if err := p.notifyPodUpdate(ctx, http.MethodPut, "/api/v1/pods", syncedPods); err != nil {
-			log.Error(err, "Failed to synchronize pods with proxy")
-			return nil, fmt.Errorf("synchronize pods with proxy: %w", err)
-		}
+	if p.syncCh == nil {
+		p.syncCh = make(chan syncWork, 1)
 	}
-
-	if len(syncErrors) > 0 {
-		return nil, errors.Join(syncErrors...)
+	select {
+	case prev := <-p.syncCh:
+		close(prev.done)
+	default:
+	}
+	p.lastSyncDone = nil
+	if len(matched) > 0 {
+		done := make(chan struct{})
+		p.lastSyncDone = done
+		p.syncCh <- syncWork{gen: p.syncGen, pods: matched, done: done}
 	}
 	return nil, nil
+}
+
+func (p *portalPlugin) reconcilePods(ctx context.Context, gen uint64, pods []*api.PodSandbox) {
+	log := klog.FromContext(ctx)
+	if ctx.Err() != nil || !p.isSyncGenCurrent(gen) {
+		return
+	}
+
+	synced := len(p.snapshotActivePods()) > 0 && p.syncActivePodsSnapshot(ctx) == nil
+	updated := false
+	for _, pod := range pods {
+		if ctx.Err() != nil || !p.isSyncGenCurrent(gen) {
+			return
+		}
+		if p.reconcilePod(ctx, gen, pod) {
+			updated = true
+		}
+	}
+
+	if ctx.Err() == nil && p.isSyncGenCurrent(gen) && (updated || (!synced && len(p.snapshotActivePods()) > 0)) {
+		if err := p.syncActivePodsSnapshot(ctx); err != nil {
+			log.Error(err, "Failed to synchronize pods with proxy")
+		}
+	}
+}
+
+func (p *portalPlugin) reconcilePod(ctx context.Context, gen uint64, pod *api.PodSandbox) bool {
+	log := klog.FromContext(ctx)
+	podMu := p.podLock(pod.Id)
+	podMu.Lock()
+	defer podMu.Unlock()
+
+	p.mu.Lock()
+	_, pending := p.pendingSync[pod.Id]
+	stale := p.syncGen != gen
+	p.mu.Unlock()
+	if stale || !pending {
+		return false
+	}
+
+	log.Info("Synchronizing existing intercepted pod sandbox", "pod", podID(pod), "id", pod.Id)
+	err := p.configurePod(ctx, pod)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.syncGen != gen {
+		return false
+	}
+	delete(p.pendingSync, pod.Id)
+	if err != nil {
+		log.Error(err, "Error synchronizing rules for pod", "pod", podID(pod))
+		_, existed := p.activePods[pod.Uid]
+		delete(p.activePods, pod.Uid)
+		return existed
+	}
+	if pod.Uid == "" {
+		return false
+	}
+	_, existed := p.activePods[pod.Uid]
+	p.activePods[pod.Uid] = buildPodInfo(pod, p.pods[pod.Id])
+	return !existed
 }
 
 func (p *portalPlugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) error {
@@ -671,6 +794,11 @@ func (p *portalPlugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) e
 	if err := p.validateRuntime(pod); err != nil {
 		return err
 	}
+
+	podMu := p.podLock(pod.Id)
+	podMu.Lock()
+	defer podMu.Unlock()
+
 	if err := p.configurePod(ctx, pod); err != nil {
 		return err
 	}
@@ -679,38 +807,27 @@ func (p *portalPlugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) e
 	state := p.pods[pod.Id]
 	p.mu.Unlock()
 
-	var ips []string
-	if len(pod.Ips) > 0 {
-		ips = pod.Ips
-	} else {
-		if state.podIP != "" {
-			ips = append(ips, state.podIP)
-		}
-		if state.podIPv6 != "" {
-			ips = append(ips, state.podIPv6)
-		}
-	}
+	info := buildPodInfo(pod, state)
 
-	info := portals.PodInfo{
-		UID:         pod.Uid,
-		Namespace:   pod.Namespace,
-		Name:        pod.Name,
-		IPs:         ips,
-		Annotations: pod.Annotations,
-		Labels:      pod.Labels,
+	p.proxyMu.Lock()
+	err := p.notifyPodUpdate(ctx, http.MethodPost, "/api/v1/pods", info)
+	if err == nil && pod.Uid != "" {
+		p.mu.Lock()
+		if p.activePods == nil {
+			p.activePods = make(map[string]portals.PodInfo)
+		}
+		p.activePods[pod.Uid] = info
+		p.mu.Unlock()
 	}
+	p.proxyMu.Unlock()
 
-	if err := p.notifyPodUpdate(ctx, http.MethodPost, "/api/v1/pods", info); err != nil {
+	if err != nil {
 		log.Error(err, "Failed to register pod with proxy", "pod", podID(pod))
-		if cErr := p.cleanupPod(ctx, pod); cErr != nil {
+		if cErr := p.cleanupPodLocked(ctx, pod); cErr != nil {
 			log.Error(cErr, "Failed to cleanup pod after registration failure", "pod", podID(pod))
 		}
 		return fmt.Errorf("register pod %s with proxy: %w", podID(pod), err)
 	}
-
-	p.mu.Lock()
-	p.activePods[pod.Uid] = info
-	p.mu.Unlock()
 
 	return nil
 }
@@ -783,6 +900,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
 
+	p.startReconcileLoop(ctx)
 	p.startProxySyncLoop(ctx)
 
 	klog.Infof("Starting service-portal-nri-plugin (name=%s, index=%s, socket=%s, proxyHost=%s, adminURL=%s)...", cfg.pluginName, cfg.pluginIndex, cfg.socketPath, cfg.proxyHost, cfg.adminURL)

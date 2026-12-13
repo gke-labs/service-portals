@@ -15,7 +15,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -24,6 +27,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/containerd/nri/pkg/api"
@@ -875,4 +879,436 @@ func TestRunNetfilter_CleanupMissingChainsIdempotent(t *testing.T) {
 	if err := runNetfilter(script, buildHostCleanupRules("veth12345")); err != nil {
 		t.Fatalf("expected cleanup on missing chains to be idempotent, got: %v", err)
 	}
+}
+
+func waitForSync(t *testing.T, p *portalPlugin) {
+	t.Helper()
+	p.mu.Lock()
+	done := p.lastSyncDone
+	p.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+func makeInterceptedPod(i int) *api.PodSandbox {
+	return &api.PodSandbox{
+		Id:        fmt.Sprintf("sandbox-%d", i),
+		Uid:       fmt.Sprintf("uid-%d", i),
+		Namespace: "default",
+		Name:      fmt.Sprintf("pod-%d", i),
+		Labels:    map[string]string{interceptLabelKey: interceptLabelVal},
+		Ips:       []string{fmt.Sprintf("10.244.0.%d", i+10)},
+	}
+}
+
+func TestSynchronize_HighPodDensityReturnsImmediately(t *testing.T) {
+	pm := portals.NewPodMap()
+	srv := httptest.NewServer(pm.AdminHandler())
+	defer srv.Close()
+
+	const numPods = 30
+	var pods []*api.PodSandbox
+	for i := 0; i < numPods; i++ {
+		pods = append(pods, makeInterceptedPod(i))
+	}
+	// Mix in non-intercepted pods to verify they are skipped.
+	for i := 0; i < 5; i++ {
+		pods = append(pods, &api.PodSandbox{
+			Id:        fmt.Sprintf("unmatched-%d", i),
+			Uid:       fmt.Sprintf("unmatched-uid-%d", i),
+			Namespace: "default",
+			Name:      fmt.Sprintf("other-%d", i),
+			Ips:       []string{fmt.Sprintf("10.244.1.%d", i+10)},
+		})
+	}
+
+	firstEntered := make(chan struct{})
+	releaseIptables := make(chan struct{})
+	var enterOnce sync.Once
+	var configuredCount int
+	var countMu sync.Mutex
+
+	p := &portalPlugin{
+		cfg: pluginConfig{
+			proxyHost:      "192.168.1.10",
+			proxyPort:      "8080",
+			proxyHTTPSPort: "8443",
+			proxyDNSPort:   "1053",
+			adminURL:       srv.URL,
+		},
+		pods:       make(map[string]podNetworkState),
+		activePods: make(map[string]portals.PodInfo),
+		resolveNet: func(_ context.Context, pod *api.PodSandbox) (string, string, string, error) {
+			return "veth-" + pod.Id, pod.Ips[0], "", nil
+		},
+		runIptables: func(rules [][]string) error {
+			// Gate netfilter setup until after Synchronize returns to deterministically
+			// prove Synchronize does not block on per-pod netfilter setup.
+			enterOnce.Do(func() { close(firstEntered) })
+			<-releaseIptables
+			countMu.Lock()
+			configuredCount++
+			countMu.Unlock()
+			return nil
+		},
+	}
+	p.startReconcileLoop(t.Context())
+
+	// Simulate containerd cancelling the short Synchronize RPC context once it returns.
+	rpcCtx, rpcCancel := context.WithCancel(t.Context())
+	updates, err := p.Synchronize(rpcCtx, pods, nil)
+	rpcCancel()
+
+	if err != nil {
+		t.Fatalf("Synchronize failed: %v", err)
+	}
+	if updates != nil {
+		t.Fatalf("expected nil container updates, got %v", updates)
+	}
+
+	// Wait until background reconciliation has entered runIptables, then unblock it.
+	<-firstEntered
+	close(releaseIptables)
+	waitForSync(t, p)
+
+	countMu.Lock()
+	gotConfigured := configuredCount
+	countMu.Unlock()
+	if gotConfigured != numPods {
+		t.Fatalf("expected %d pods configured in background, got %d", numPods, gotConfigured)
+	}
+
+	p.mu.Lock()
+	gotPods := len(p.pods)
+	p.mu.Unlock()
+	if gotPods != numPods {
+		t.Fatalf("expected %d tracked pods, got %d", numPods, gotPods)
+	}
+
+	for i := 0; i < numPods; i++ {
+		ip := fmt.Sprintf("10.244.0.%d", i+10)
+		if info, ok := pm.GetPodByIP(ip); !ok || info.UID != fmt.Sprintf("uid-%d", i) {
+			t.Errorf("expected proxy PodMap to contain pod uid-%d at IP %s", i, ip)
+		}
+	}
+}
+
+func TestSynchronize_StopPodSandboxRace(t *testing.T) {
+	pm := portals.NewPodMap()
+	srv := httptest.NewServer(pm.AdminHandler())
+	defer srv.Close()
+
+	pod1 := makeInterceptedPod(1)
+	pod2 := makeInterceptedPod(2)
+
+	pod1Started := make(chan struct{})
+	releasePod1 := make(chan struct{})
+
+	var mu sync.Mutex
+	installed := map[string]int{}
+	cleaned := map[string]int{}
+
+	p := &portalPlugin{
+		cfg: pluginConfig{
+			proxyHost:      "192.168.1.10",
+			proxyPort:      "8080",
+			proxyHTTPSPort: "8443",
+			proxyDNSPort:   "1053",
+			adminURL:       srv.URL,
+		},
+		pods:       make(map[string]podNetworkState),
+		activePods: make(map[string]portals.PodInfo),
+		resolveNet: func(_ context.Context, pod *api.PodSandbox) (string, string, string, error) {
+			if pod.Id == pod1.Id {
+				close(pod1Started)
+				<-releasePod1
+			}
+			return "veth-" + pod.Id, pod.Ips[0], "", nil
+		},
+		runIptables: func(rules [][]string) error {
+			if len(rules) == 0 {
+				return nil
+			}
+			first := strings.Join(rules[0], " ")
+			if strings.Contains(first, "-N PORTAL_PR_") {
+				iface := strings.TrimPrefix(rules[0][3], "PORTAL_PR_")
+				mu.Lock()
+				installed[iface]++
+				mu.Unlock()
+			} else if strings.Contains(first, "-D PREROUTING -i ") {
+				iface := rules[0][5]
+				mu.Lock()
+				cleaned[iface]++
+				mu.Unlock()
+			}
+			return nil
+		},
+		runIp6tables: func(rules [][]string) error { return nil },
+	}
+	p.startReconcileLoop(t.Context())
+
+	if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{pod1, pod2}, nil); err != nil {
+		t.Fatalf("Synchronize failed: %v", err)
+	}
+
+	<-pod1Started
+	if err := p.StopPodSandbox(t.Context(), pod2); err != nil {
+		t.Fatalf("StopPodSandbox(pod2) failed: %v", err)
+	}
+	close(releasePod1)
+	waitForSync(t, p)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if installed["veth-sandbox-1"] != 1 {
+		t.Errorf("expected pod1 rules installed once, got %d", installed["veth-sandbox-1"])
+	}
+	if installed["veth-sandbox-2"] != 0 {
+		t.Errorf("expected stopped pod2 NOT to have rules installed after StopPodSandbox, got %d", installed["veth-sandbox-2"])
+	}
+	if cleaned["veth-sandbox-2"] != 1 {
+		t.Errorf("expected pod2 rules cleaned up once, got %d", cleaned["veth-sandbox-2"])
+	}
+	if _, ok := pm.GetPodByIP(pod2.Ips[0]); ok {
+		t.Errorf("expected stopped pod2 to be absent from proxy PodMap")
+	}
+	if _, ok := pm.GetPodByIP(pod1.Ips[0]); !ok {
+		t.Errorf("expected running pod1 to remain in proxy PodMap")
+	}
+}
+
+func TestSynchronize_ConcurrentRunPodSandboxAndFailClosed(t *testing.T) {
+	t.Run("RunPodSandbox preserved across background Synchronize PUT", func(t *testing.T) {
+		pm := portals.NewPodMap()
+		srv := httptest.NewServer(pm.AdminHandler())
+		defer srv.Close()
+
+		// Pod without pre-reported IPs forces a final PUT after background reconciliation finishes.
+		syncPod := makeInterceptedPod(1)
+		syncPod.Ips = nil
+		newPod := makeInterceptedPod(2)
+
+		syncStarted := make(chan struct{})
+		releaseSync := make(chan struct{})
+
+		p := &portalPlugin{
+			cfg: pluginConfig{
+				proxyHost:      "192.168.1.10",
+				proxyPort:      "8080",
+				proxyHTTPSPort: "8443",
+				proxyDNSPort:   "1053",
+				adminURL:       srv.URL,
+			},
+			pods:       make(map[string]podNetworkState),
+			activePods: make(map[string]portals.PodInfo),
+			resolveNet: func(_ context.Context, pod *api.PodSandbox) (string, string, string, error) {
+				if pod.Id == syncPod.Id {
+					close(syncStarted)
+					<-releaseSync
+					return "veth-sync-1", "10.244.0.11", "", nil
+				}
+				return "veth-new-2", pod.Ips[0], "", nil
+			},
+			runIptables: func(rules [][]string) error { return nil },
+		}
+		p.startReconcileLoop(t.Context())
+
+		if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{syncPod}, nil); err != nil {
+			t.Fatalf("Synchronize failed: %v", err)
+		}
+		<-syncStarted
+
+		// Start a brand-new pod concurrently while Synchronize background reconcile is in flight.
+		if err := p.RunPodSandbox(t.Context(), newPod); err != nil {
+			t.Fatalf("RunPodSandbox(newPod) failed: %v", err)
+		}
+
+		close(releaseSync)
+		waitForSync(t, p)
+
+		if _, ok := pm.GetPodByIP("10.244.0.11"); !ok {
+			t.Errorf("expected synchronized pod to be in proxy PodMap")
+		}
+		if _, ok := pm.GetPodByIP(newPod.Ips[0]); !ok {
+			t.Errorf("expected concurrently started newPod to remain in proxy PodMap after Synchronize PUT")
+		}
+	})
+
+	t.Run("RunPodSandbox fails closed and rolls back netfilter rules on proxy error", func(t *testing.T) {
+		errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "proxy unavailable", http.StatusInternalServerError)
+		}))
+		defer errSrv.Close()
+
+		pod := makeInterceptedPod(3)
+		cleanedUp := false
+		p := &portalPlugin{
+			cfg: pluginConfig{
+				proxyHost:      "192.168.1.10",
+				proxyPort:      "8080",
+				proxyHTTPSPort: "8443",
+				proxyDNSPort:   "1053",
+				adminURL:       errSrv.URL,
+			},
+			pods:       make(map[string]podNetworkState),
+			activePods: make(map[string]portals.PodInfo),
+			resolveNet: func(_ context.Context, pod *api.PodSandbox) (string, string, string, error) {
+				return "veth-fail-3", pod.Ips[0], "", nil
+			},
+			runIptables: func(rules [][]string) error {
+				if len(rules) > 0 && strings.Contains(strings.Join(rules[0], " "), "-D PREROUTING -i veth-fail-3") {
+					cleanedUp = true
+				}
+				return nil
+			},
+			runIp6tables: func(rules [][]string) error { return nil },
+		}
+
+		if err := p.RunPodSandbox(t.Context(), pod); err == nil {
+			t.Fatalf("expected RunPodSandbox to fail closed when proxy registration fails")
+		}
+		if !cleanedUp {
+			t.Errorf("expected RunPodSandbox rollback to clean up host netfilter rules")
+		}
+		if len(p.pods) != 0 || len(p.activePods) != 0 {
+			t.Errorf("expected empty pod tracking after rollback, got pods=%d activePods=%d", len(p.pods), len(p.activePods))
+		}
+	})
+
+	t.Run("Synchronize evicts failed pod from activePods and proxy PodMap", func(t *testing.T) {
+		pm := portals.NewPodMap()
+		srv := httptest.NewServer(pm.AdminHandler())
+		defer srv.Close()
+
+		badPod := makeInterceptedPod(10)
+		goodPod := makeInterceptedPod(11)
+
+		p := &portalPlugin{
+			cfg: pluginConfig{
+				proxyHost:      "192.168.1.10",
+				proxyPort:      "8080",
+				proxyHTTPSPort: "8443",
+				proxyDNSPort:   "1053",
+				adminURL:       srv.URL,
+			},
+			pods:       make(map[string]podNetworkState),
+			activePods: make(map[string]portals.PodInfo),
+			resolveNet: func(_ context.Context, pod *api.PodSandbox) (string, string, string, error) {
+				if pod.Id == badPod.Id {
+					return "", "", "", errors.New("netns vanished")
+				}
+				return "veth-good-11", pod.Ips[0], "", nil
+			},
+			runIptables: func(rules [][]string) error { return nil },
+		}
+		p.startReconcileLoop(t.Context())
+
+		if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{badPod, goodPod}, nil); err != nil {
+			t.Fatalf("expected Synchronize to succeed without disconnecting plugin, got %v", err)
+		}
+		waitForSync(t, p)
+
+		p.mu.Lock()
+		_, hasGood := p.pods[goodPod.Id]
+		_, hasBad := p.pods[badPod.Id]
+		_, activeGood := p.activePods[goodPod.Uid]
+		_, activeBad := p.activePods[badPod.Uid]
+		p.mu.Unlock()
+		if !hasGood || !activeGood {
+			t.Errorf("expected healthy pod to be tracked in pods (%v) and activePods (%v)", hasGood, activeGood)
+		}
+		if hasBad || activeBad {
+			t.Errorf("expected failed pod to be absent from pods (%v) and activePods (%v)", hasBad, activeBad)
+		}
+		if _, ok := pm.GetPodByIP(goodPod.Ips[0]); !ok {
+			t.Errorf("expected healthy pod to be present in proxy PodMap")
+		}
+		if _, ok := pm.GetPodByIP(badPod.Ips[0]); ok {
+			t.Errorf("expected failed pod to be evicted from proxy PodMap")
+		}
+
+		// Also verify when the only pod in Synchronize fails, the proxy PodMap is cleared.
+		if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{badPod}, nil); err != nil {
+			t.Fatalf("Synchronize(only badPod) failed: %v", err)
+		}
+		waitForSync(t, p)
+
+		p.mu.Lock()
+		activeLen := len(p.activePods)
+		p.mu.Unlock()
+		if activeLen != 0 {
+			t.Errorf("expected empty activePods when only pod fails, got %d", activeLen)
+		}
+		if _, ok := pm.GetPodByIP(badPod.Ips[0]); ok {
+			t.Errorf("expected proxy PodMap to drop failed sole pod")
+		}
+	})
+
+	t.Run("Second Synchronize supersedes in-flight reconciliation cleanly", func(t *testing.T) {
+		pm := portals.NewPodMap()
+		srv := httptest.NewServer(pm.AdminHandler())
+		defer srv.Close()
+
+		gen1Pod1 := makeInterceptedPod(20)
+		gen1Pod2 := makeInterceptedPod(21)
+		gen2Pod := makeInterceptedPod(22)
+
+		gen1Started := make(chan struct{})
+		releaseGen1 := make(chan struct{})
+		var mu sync.Mutex
+		configured := map[string]int{}
+
+		p := &portalPlugin{
+			cfg: pluginConfig{
+				proxyHost:      "192.168.1.10",
+				proxyPort:      "8080",
+				proxyHTTPSPort: "8443",
+				proxyDNSPort:   "1053",
+				adminURL:       srv.URL,
+			},
+			pods:       make(map[string]podNetworkState),
+			activePods: make(map[string]portals.PodInfo),
+			resolveNet: func(_ context.Context, pod *api.PodSandbox) (string, string, string, error) {
+				if pod.Id == gen1Pod1.Id {
+					close(gen1Started)
+					<-releaseGen1
+				}
+				mu.Lock()
+				configured[pod.Id]++
+				mu.Unlock()
+				return "veth-" + pod.Id, pod.Ips[0], "", nil
+			},
+			runIptables: func(rules [][]string) error { return nil },
+		}
+		p.startReconcileLoop(t.Context())
+
+		if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{gen1Pod1, gen1Pod2}, nil); err != nil {
+			t.Fatalf("Synchronize(gen1) failed: %v", err)
+		}
+		<-gen1Started
+
+		if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{gen2Pod}, nil); err != nil {
+			t.Fatalf("Synchronize(gen2) failed: %v", err)
+		}
+		close(releaseGen1)
+		waitForSync(t, p)
+
+		mu.Lock()
+		gotGen1Pod2 := configured[gen1Pod2.Id]
+		gotGen2Pod := configured[gen2Pod.Id]
+		mu.Unlock()
+		if gotGen1Pod2 != 0 {
+			t.Errorf("expected stale gen1Pod2 not to be configured after gen2 superseded gen1, got %d", gotGen1Pod2)
+		}
+		if gotGen2Pod != 1 {
+			t.Errorf("expected gen2Pod to be configured once, got %d", gotGen2Pod)
+		}
+		if _, ok := pm.GetPodByIP(gen2Pod.Ips[0]); !ok {
+			t.Errorf("expected gen2Pod in proxy PodMap")
+		}
+		if _, ok := pm.GetPodByIP(gen1Pod1.Ips[0]); ok {
+			t.Errorf("expected superseded gen1Pod1 to be absent from proxy PodMap")
+		}
+	})
 }
