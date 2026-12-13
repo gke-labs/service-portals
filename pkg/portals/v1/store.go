@@ -195,7 +195,7 @@ func (s *BindingStore) loadFromDisk() error {
 		for k, v := range stored.GetSecrets() {
 			var meta *SecretMetadata
 			if v.GetMetadata() != nil {
-				meta = proto.Clone(v.GetMetadata()).(*SecretMetadata)
+				meta = proto.CloneOf(v.GetMetadata())
 			}
 			entry.secrets[k] = storedSecret{
 				value:    SecretBytes{value: bytes.Clone(v.GetValue())},
@@ -282,7 +282,7 @@ func (s *BindingStore) Bind(ctx context.Context, req *PodPolicy) (*BindResponse,
 	defer s.mu.Unlock()
 
 	entry := s.pods[req.GetPodUid()]
-	newEntry := &podEntry{identity: req.GetIdentity(), policy: proto.Clone(policy).(*EgressPolicy), bound: true, revision: req.GetRevision(), updatedAt: time.Now()}
+	newEntry := &podEntry{identity: req.GetIdentity(), policy: proto.CloneOf(policy), bound: true, revision: req.GetRevision(), updatedAt: time.Now()}
 	if entry != nil {
 		newEntry.secrets = entry.secrets
 	} else {
@@ -317,7 +317,7 @@ func (s *BindingStore) InjectSecrets(ctx context.Context, req *PodSecrets) (*Inj
 		}
 		var meta *SecretMetadata
 		if v.GetMetadata() != nil {
-			meta = proto.Clone(v.GetMetadata()).(*SecretMetadata)
+			meta = proto.CloneOf(v.GetMetadata())
 		}
 		newSecrets[k] = storedSecret{
 			value:    SecretBytes{value: bytes.Clone(v.GetValue())},
@@ -445,7 +445,7 @@ func cloneSecretMetadata(secrets map[string]storedSecret) map[string]*SecretMeta
 	out := make(map[string]*SecretMetadata, len(secrets))
 	for k, v := range secrets {
 		if v.metadata != nil {
-			out[k] = proto.Clone(v.metadata).(*SecretMetadata)
+			out[k] = proto.CloneOf(v.metadata)
 		} else {
 			out[k] = &SecretMetadata{}
 		}
@@ -478,7 +478,7 @@ func (s *BindingStore) Get(ctx context.Context, req *GetRequest) (*GetResponse, 
 	return &GetResponse{
 		PodUid:         req.GetPodUid(),
 		Identity:       entry.identity,
-		Policy:         proto.Clone(entry.policy).(*EgressPolicy),
+		Policy:         proto.CloneOf(entry.policy),
 		Bound:          true,
 		Status:         accStatus,
 		MissingSecrets: missing,
