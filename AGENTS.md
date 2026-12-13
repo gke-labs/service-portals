@@ -60,3 +60,17 @@ The git history is the permanent record; the GitHub PR description is not. It is
 
 - **One exported name per operation and per type.** New code gets one exported name per operation and per type; no aliases, forwarding wrappers, or convenience variants until a caller needs them (such as a method plus a package function plus a forwarding wrapper, type aliases, or `GetX` next to `X`).
 - **No unused exported identifiers.** Exported identifiers with no caller in the PR are not added. Reviewers and future readers have to work out that the names are the same thing, and unused exported API is surface we then have to keep.
+
+---
+
+## Tests
+
+**Catch integration failures with real code in `tests/e2e`.** The CI suites (`ap-e2e`, `ap-e2e-dual`, `ap-e2e-gvisor`) exercise real components together. Do not rebuild components out of mocks or fakes to prove what those suites already cover.
+
+- **Test the outcome, not the implementation.** Verify real behavior and realistic failure modes instead of checking static constants, mirroring internal call sequences, mocking every collaborator, or duplicating the same wiring check across multiple layers.
+- **Keep tests in proportion to the change.** Write focused input-and-output unit tests for tricky logic—such as parsers, netfilter rule generation, cache keying/framing, or security boundaries. Do not add test-only constructor seams or hundreds of lines of fake scaffolding for a small change; every future change has to carry that test code.
+- **Prefer fault-tolerant design over testing every failure.** Do not write a dedicated mocked test for every individual failure path. Instead, return errors cleanly (failing closed on security boundaries) and let callers or Kubernetes reconciliation retry until the system converges.
+- **Extend existing suites first.** When `tests/e2e` does not reach a failure, extend the existing suite with the fault, workload, or assertion instead of writing a large mocked unit-test scenario.
+- **Ask which existing suite catches the regression.** For a bug fix, name the existing suite that catches the regression in the commit message. Skip adding a new unit test when an existing suite already covers the failure, and add one only when the test is small.
+- **Rely on the Go compiler, vet, and `ap-lint`.** Compiling, vetting, and linting already catch structural errors, so a unit test must verify real behavior to earn its place.
+- **Keep test code simple.** Keep `*_test.go` files correct and readable at a lower bar than production code. Skip input validation beyond what catches real mistakes, keep the structure simple, and never write tests for test code.
