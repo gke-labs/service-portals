@@ -82,22 +82,6 @@ func (s *diskStore) Write(ctx context.Context, key string, meta any, body io.Rea
 	return s.WriteFramed(key, meta, body, expectedBodySize, modTime)
 }
 
-// Gate enforces GET/HEAD methods (405 with Allow) and a fail-closed host allowlist (403).
-func Gate(allowed *Allowlist, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if !allowed.Allowed(r.Host) {
-			http.Error(w, "host not allowed", http.StatusForbidden)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
 // HasAuth reports whether r carries Authorization or Cookie credentials (RFC 9111 §3.5).
 func HasAuth(r *http.Request) bool {
 	return r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != ""

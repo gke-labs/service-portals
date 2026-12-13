@@ -123,53 +123,7 @@ func TestDiskStore(t *testing.T) {
 	}
 }
 
-func TestGateAndHasAuth(t *testing.T) {
-	allowed, err := ParseAllowlist([]string{"allowed.example.com"})
-	if err != nil {
-		t.Fatalf("ParseAllowlist: %v", err)
-	}
-	var calls atomic.Int32
-	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		w.WriteHeader(http.StatusOK)
-	})
-
-	// Nil allowlist is fail-closed.
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "http://allowed.example.com/", nil)
-	Gate(nil, next).ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden || calls.Load() != 0 {
-		t.Fatalf("nil allowlist: code=%d calls=%d, want 403/0", rec.Code, calls.Load())
-	}
-
-	h := Gate(allowed, next)
-	// Non-GET/HEAD rejected with 405 and Allow header.
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://allowed.example.com/", nil))
-	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" || calls.Load() != 0 {
-		t.Fatalf("POST: code=%d allow=%q calls=%d", rec.Code, rec.Header().Get("Allow"), calls.Load())
-	}
-
-	// Disallowed host rejected with 403.
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://evil.example.com/", nil))
-	if rec.Code != http.StatusForbidden || calls.Load() != 0 {
-		t.Fatalf("disallowed host: code=%d calls=%d", rec.Code, calls.Load())
-	}
-
-	// Allowed host with GET and HEAD passes through.
-	for _, m := range []string{http.MethodGet, http.MethodHead} {
-		rec = httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(m, "http://allowed.example.com/ok", nil))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("%s allowed host: code=%d, want 200", m, rec.Code)
-		}
-	}
-	if calls.Load() != 2 {
-		t.Fatalf("calls = %d, want 2", calls.Load())
-	}
-
-	// HasAuth checks Authorization and Cookie.
+func TestHasAuth(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "http://allowed.example.com/", nil)
 	if HasAuth(r) {
 		t.Fatal("HasAuth = true for anonymous request")
