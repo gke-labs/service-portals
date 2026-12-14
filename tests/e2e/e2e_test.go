@@ -2890,10 +2890,13 @@ spec:
 	// goproxy-service-portal -> fake Go module proxy upstream, verifying both TLS and caching.
 	t.Run("BackendURL_GoproxyCache", func(t *testing.T) {
 		const (
-			goproxyNS       = "goproxy-e2e"
-			goproxyPodName  = "test-client-goproxy"
-			modulePath      = "/example.com/mod/@v/v1.0.0.info"
-			expectedPayload = `{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`
+			goproxyNS      = "goproxy-e2e"
+			goproxyPodName = "test-client-goproxy"
+			infoPayload    = `{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`
+			modPayload     = "module example.com/mod\n\ngo 1.21\n"
+			zipPayload     = "fake-goproxy-zip-payload"
+			headPath       = "/example.com/head/@v/v1.2.3.info"
+			listPath       = "/example.com/mod/@v/list"
 		)
 
 		upstreamManifest := fmt.Sprintf(`
@@ -2956,7 +2959,7 @@ spec:%s
 			h.RunCommand("kubectl", "-n", "service-portal-system", "delete", "deployment,service", "goproxy-service-portal", "--ignore-not-found")
 		})
 		upstreamURL := fmt.Sprintf("http://goproxy-upstream.%s.svc.cluster.local:8080", goproxyNS)
-		patchJSON := fmt.Sprintf(`[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--upstream-url=%s"}]`, upstreamURL)
+		patchJSON := fmt.Sprintf(`[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--upstream-url=%s"},{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--mutable-ttl=4s"}]`, upstreamURL)
 		h.RunCommand("kubectl", "-n", "service-portal-system", "patch", "deployment", "goproxy-service-portal", "--type=json", "-p", patchJSON)
 		h.WaitForDeploymentInNamespace("service-portal-system", "goproxy-service-portal", 2*time.Minute)
 		// kubectl rollout status returns as soon as the old pod's deletionTimestamp is set;
@@ -3021,30 +3024,93 @@ spec:
 			}
 		})
 
-		// Issue two transparent HTTPS requests using only the portal's injected CA (no GOPROXY or proxy env vars).
-		for attempt := 1; attempt <= 2; attempt++ {
+		// Issue transparent HTTPS requests using only the portal's injected CA (no GOPROXY or proxy env vars).
+		fetch := func(path, wantCT, wantBody string) {
+			t.Helper()
 			cmd := exec.Command("kubectl", "exec", goproxyPodName, "-n", goproxyNS, "-c", "workload", "--",
 				"wget", "--ca-certificate=/etc/service-portal/ca/tls.crt", "-T", "10", "-S", "-O-",
-				"https://proxy.golang.org"+modulePath)
+				"https://proxy.golang.org"+path)
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
 			if err := cmd.Run(); err != nil {
-				t.Fatalf("attempt %d: HTTPS request to proxy.golang.org failed: %v\nstdout: %s\nstderr: %s", attempt, err, stdout.String(), stderr.String())
+				t.Fatalf("GET %s failed: %v\nstdout: %s\nstderr: %s", path, err, stdout.String(), stderr.String())
 			}
-			if !strings.Contains(stderr.String(), "200 OK") {
-				t.Fatalf("attempt %d: expected 200 OK status, got stderr:\n%s", attempt, stderr.String())
+			headers := strings.ToLower(stderr.String())
+			if !strings.Contains(stderr.String(), "200 OK") || !strings.Contains(headers, "content-type: "+wantCT) {
+				t.Fatalf("GET %s: want 200 OK and content-type %q, got stderr:\n%s", path, wantCT, stderr.String())
 			}
-			if got := strings.TrimSpace(stdout.String()); got != expectedPayload {
-				t.Fatalf("attempt %d: expected payload %q, got %q", attempt, expectedPayload, got)
+			if got := stdout.String(); got != wantBody {
+				t.Fatalf("GET %s: got payload %q, want %q", path, got, wantBody)
+			}
+		}
+		head := func(path, wantCT string, wantLen int) {
+			t.Helper()
+			cmd := exec.Command("kubectl", "exec", goproxyPodName, "-n", goproxyNS, "-c", "workload", "--",
+				"wget", "--ca-certificate=/etc/service-portal/ca/tls.crt", "-T", "10", "-S", "--spider",
+				"https://proxy.golang.org"+path)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("HEAD %s failed: %v\noutput: %s", path, err, out)
+			}
+			headers := strings.ToLower(string(out))
+			wantCL := fmt.Sprintf("content-length: %d", wantLen)
+			if !strings.Contains(string(out), "200 OK") || !strings.Contains(headers, "content-type: "+wantCT) || !strings.Contains(headers, wantCL) {
+				t.Fatalf("HEAD %s: want 200 OK, %q, %q, got:\n%s", path, wantCT, wantCL, out)
 			}
 		}
 
-		upstreamLogs := h.GetPodLogsByNamespaceAndLabel(goproxyNS, "app=goproxy-upstream", "toolbox")
-		if count := strings.Count(upstreamLogs, "Received request: GET "+modulePath); count != 1 {
-			t.Fatalf("expected fake upstream to receive exactly 1 request for %s, got %d\nlogs:\n%s", modulePath, count, upstreamLogs)
+		// 1. Immutable artifacts (.info, .mod, .zip): each fetched twice, hitting upstream once.
+		immutableCases := []struct {
+			path, contentType, body string
+		}{
+			{"/example.com/mod/@v/v1.0.0.info", "application/json", infoPayload},
+			{"/example.com/mod/@v/v1.0.0.mod", "text/plain; charset=utf-8", modPayload},
+			{"/example.com/mod/@v/v1.0.0.zip", "application/zip", zipPayload},
 		}
-		t.Logf("verified transparent HTTPS forwarding to goproxy-service-portal served 2 requests with 1 upstream hit")
+		for _, tc := range immutableCases {
+			fetch(tc.path, tc.contentType, tc.body)
+			fetch(tc.path, tc.contentType, tc.body)
+		}
+
+		// 2. HEAD populates the cache on miss, then subsequent GET and HEAD hit cache.
+		head(headPath, "application/json", len(infoPayload))
+		fetch(headPath, "application/json", infoPayload)
+		head(headPath, "application/json", len(infoPayload))
+
+		// 3. Mutable /@v/list: two back-to-back GETs in one exec stay within the 4s TTL
+		// and return the cached first version; after TTL expiry, a fresh list is fetched.
+		burstScript := fmt.Sprintf(
+			"set -e; wget --ca-certificate=/etc/service-portal/ca/tls.crt -T 10 -qO- https://proxy.golang.org%s; printf '===SPLIT===\\n'; wget --ca-certificate=/etc/service-portal/ca/tls.crt -T 10 -qO- https://proxy.golang.org%s",
+			listPath, listPath,
+		)
+		burstOut, err := exec.Command("kubectl", "exec", goproxyPodName, "-n", goproxyNS, "-c", "workload", "--", "/bin/sh", "-c", burstScript).CombinedOutput()
+		if err != nil {
+			t.Fatalf("within-TTL GET %s failed: %v\noutput: %s", listPath, err, burstOut)
+		}
+		if got, want := string(burstOut), "v1.0.0\n===SPLIT===\nv1.0.0\n"; got != want {
+			t.Fatalf("within-TTL GET %s = %q, want %q", listPath, got, want)
+		}
+		time.Sleep(5 * time.Second)
+		fetch(listPath, "text/plain; charset=utf-8", "v1.0.0\nv1.1.0\n")
+		// Immutable artifacts must remain cached even after MutableTTL has elapsed.
+		fetch("/example.com/mod/@v/v1.0.0.info", "application/json", infoPayload)
+
+		upstreamLogs := h.GetPodLogsByNamespaceAndLabel(goproxyNS, "app=goproxy-upstream", "toolbox")
+		for _, p := range []string{
+			"/example.com/mod/@v/v1.0.0.info",
+			"/example.com/mod/@v/v1.0.0.mod",
+			"/example.com/mod/@v/v1.0.0.zip",
+			headPath,
+		} {
+			if getCount, total := strings.Count(upstreamLogs, "Received request: GET "+p), strings.Count(upstreamLogs, " "+p+" "); getCount != 1 || total != 1 {
+				t.Fatalf("expected fake upstream to receive exactly 1 GET and no other methods (e.g. HEAD) for %s, got GET=%d total=%d\nlogs:\n%s", p, getCount, total, upstreamLogs)
+			}
+		}
+		if count := strings.Count(upstreamLogs, "Received request: GET "+listPath); count != 2 {
+			t.Fatalf("expected fake upstream to receive exactly 2 GETs for %s (initial + post-TTL), got %d\nlogs:\n%s", listPath, count, upstreamLogs)
+		}
+		t.Logf("verified goproxy-service-portal e2e: immutable .info/.mod/.zip caching, HEAD, and mutable /@v/list TTL expiry")
 	})
 }
 
