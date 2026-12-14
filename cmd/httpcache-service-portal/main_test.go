@@ -39,11 +39,14 @@ func TestParseFlags(t *testing.T) {
 	if defaults.listenAddr != ":8080" {
 		t.Errorf("listenAddr = %q, want :8080", defaults.listenAddr)
 	}
-	if defaults.cacheCfg.Dir != "/cache" {
-		t.Errorf("cacheDir = %q, want /cache", defaults.cacheCfg.Dir)
+	if defaults.cacheCfg.Disk.Dir != "/cache" {
+		t.Errorf("cacheDir = %q, want /cache", defaults.cacheCfg.Disk.Dir)
 	}
-	if defaults.cacheCfg.MaxBytes != wantDisk.MaxBytes {
-		t.Errorf("maxCacheBytes = %d, want %d", defaults.cacheCfg.MaxBytes, wantDisk.MaxBytes)
+	if defaults.cacheCfg.Disk.MaxBytes != wantDisk.MaxBytes {
+		t.Errorf("maxCacheBytes = %d, want %d", defaults.cacheCfg.Disk.MaxBytes, wantDisk.MaxBytes)
+	}
+	if defaults.cacheCfg.RemoteURL != "" {
+		t.Errorf("remoteCacheURL = %q, want empty", defaults.cacheCfg.RemoteURL)
 	}
 	if defaults.httpCfg.MaxObjectBytes != wantHTTP.MaxObjectBytes {
 		t.Errorf("maxObjectBytes = %d, want %d", defaults.httpCfg.MaxObjectBytes, wantHTTP.MaxObjectBytes)
@@ -65,6 +68,7 @@ func TestParseFlags(t *testing.T) {
 		"--listen-addr=:9090",
 		"--cache-dir=/tmp/http-cache",
 		"--max-cache-bytes=2048",
+		"--remote-cache-url=gs://my-bucket/http",
 		"--max-object-bytes=1024",
 		"--allowed-hosts=deb.debian.org,*.k8s.io",
 		"--plain-http-hosts=deb.debian.org",
@@ -77,11 +81,14 @@ func TestParseFlags(t *testing.T) {
 	if custom.listenAddr != ":9090" {
 		t.Errorf("listenAddr = %q, want :9090", custom.listenAddr)
 	}
-	if custom.cacheCfg.Dir != "/tmp/http-cache" {
-		t.Errorf("cacheDir = %q, want /tmp/http-cache", custom.cacheCfg.Dir)
+	if custom.cacheCfg.Disk.Dir != "/tmp/http-cache" {
+		t.Errorf("cacheDir = %q, want /tmp/http-cache", custom.cacheCfg.Disk.Dir)
 	}
-	if custom.cacheCfg.MaxBytes != 2048 {
-		t.Errorf("maxCacheBytes = %d, want 2048", custom.cacheCfg.MaxBytes)
+	if custom.cacheCfg.Disk.MaxBytes != 2048 {
+		t.Errorf("maxCacheBytes = %d, want 2048", custom.cacheCfg.Disk.MaxBytes)
+	}
+	if custom.cacheCfg.RemoteURL != "gs://my-bucket/http" {
+		t.Errorf("remoteCacheURL = %q, want gs://my-bucket/http", custom.cacheCfg.RemoteURL)
 	}
 	if custom.httpCfg.MaxObjectBytes != 1024 {
 		t.Errorf("maxObjectBytes = %d, want 1024", custom.httpCfg.MaxObjectBytes)
@@ -114,6 +121,8 @@ func TestNewHandlerValidation(t *testing.T) {
 		{"negative max cache bytes", []string{"--cache-dir=" + dir, "--max-cache-bytes=-1"}},
 		{"negative max object bytes", []string{"--cache-dir=" + dir, "--max-object-bytes=-1"}},
 		{"negative default ttl", []string{"--cache-dir=" + dir, "--default-ttl=-1s"}},
+		{"unsupported remote cache scheme", []string{"--cache-dir=" + dir, "--remote-cache-url=s3://bucket/prefix"}},
+		{"invalid remote cache url", []string{"--cache-dir=" + dir, "--remote-cache-url=gs://"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -121,7 +130,7 @@ func TestNewHandlerValidation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseFlags(%v): %v", tc.args, err)
 			}
-			if _, err := newHandler(opts); err == nil {
+			if _, err := newHandler(t.Context(), opts); err == nil {
 				t.Fatalf("newHandler(%s) succeeded, want error", tc.name)
 			}
 		})
@@ -134,7 +143,7 @@ func TestHealthzAndHandlerWiring(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseFlags: %v", err)
 		}
-		h, err := newHandler(opts)
+		h, err := newHandler(t.Context(), opts)
 		if err != nil {
 			t.Fatalf("newHandler: %v", err)
 		}
@@ -181,7 +190,7 @@ func TestHealthzAndHandlerWiring(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseFlags: %v", err)
 		}
-		h, err := newHandler(opts)
+		h, err := newHandler(t.Context(), opts)
 		if err != nil {
 			t.Fatalf("newHandler: %v", err)
 		}

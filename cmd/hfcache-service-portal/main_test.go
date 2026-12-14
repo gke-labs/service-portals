@@ -29,7 +29,7 @@ func startPortal(t *testing.T, allowedHosts string) (*httptest.Server, *http.Cli
 	t.Helper()
 	var opts options
 	opts.cacheCfg.InitDefaults()
-	opts.cacheCfg.Dir = t.TempDir()
+	opts.cacheCfg.Disk.Dir = t.TempDir()
 	opts.hfCfg.InitDefaults()
 	opts.hfCfg.UpstreamScheme = "http"
 	opts.hfCfg.Client.AllowPrivateIPs = true

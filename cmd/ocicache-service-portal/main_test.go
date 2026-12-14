@@ -39,11 +39,14 @@ func TestParseFlags(t *testing.T) {
 	if defaults.listenAddr != ":8080" {
 		t.Errorf("listenAddr = %q, want :8080", defaults.listenAddr)
 	}
-	if defaults.cacheCfg.Dir != "/cache" {
-		t.Errorf("cacheDir = %q, want /cache", defaults.cacheCfg.Dir)
+	if defaults.cacheCfg.Disk.Dir != "/cache" {
+		t.Errorf("cacheDir = %q, want /cache", defaults.cacheCfg.Disk.Dir)
 	}
-	if defaults.cacheCfg.MaxBytes != wantDisk.MaxBytes {
-		t.Errorf("maxCacheBytes = %d, want %d", defaults.cacheCfg.MaxBytes, wantDisk.MaxBytes)
+	if defaults.cacheCfg.Disk.MaxBytes != wantDisk.MaxBytes {
+		t.Errorf("maxCacheBytes = %d, want %d", defaults.cacheCfg.Disk.MaxBytes, wantDisk.MaxBytes)
+	}
+	if defaults.cacheCfg.RemoteURL != "" {
+		t.Errorf("remoteCacheURL = %q, want empty", defaults.cacheCfg.RemoteURL)
 	}
 	if defaults.allowedHosts != "" {
 		t.Errorf("allowedHosts = %q, want empty", defaults.allowedHosts)
@@ -59,6 +62,7 @@ func TestParseFlags(t *testing.T) {
 		"--listen-addr=:9090",
 		"--cache-dir=/tmp/oci-cache",
 		"--max-cache-bytes=2048",
+		"--remote-cache-url=gs://my-bucket/oci",
 		"--allowed-hosts=ghcr.io,*.pkg.dev",
 		"--tag-ttl=30s",
 		"--upstream-scheme=http",
@@ -69,11 +73,14 @@ func TestParseFlags(t *testing.T) {
 	if custom.listenAddr != ":9090" {
 		t.Errorf("listenAddr = %q, want :9090", custom.listenAddr)
 	}
-	if custom.cacheCfg.Dir != "/tmp/oci-cache" {
-		t.Errorf("cacheDir = %q, want /tmp/oci-cache", custom.cacheCfg.Dir)
+	if custom.cacheCfg.Disk.Dir != "/tmp/oci-cache" {
+		t.Errorf("cacheDir = %q, want /tmp/oci-cache", custom.cacheCfg.Disk.Dir)
 	}
-	if custom.cacheCfg.MaxBytes != 2048 {
-		t.Errorf("maxCacheBytes = %d, want 2048", custom.cacheCfg.MaxBytes)
+	if custom.cacheCfg.Disk.MaxBytes != 2048 {
+		t.Errorf("maxCacheBytes = %d, want 2048", custom.cacheCfg.Disk.MaxBytes)
+	}
+	if custom.cacheCfg.RemoteURL != "gs://my-bucket/oci" {
+		t.Errorf("remoteCacheURL = %q, want gs://my-bucket/oci", custom.cacheCfg.RemoteURL)
 	}
 	if custom.allowedHosts != "ghcr.io,*.pkg.dev" {
 		t.Errorf("allowedHosts = %q, want ghcr.io,*.pkg.dev", custom.allowedHosts)
@@ -97,6 +104,8 @@ func TestNewHandlerValidation(t *testing.T) {
 		{"invalid upstream scheme", []string{"--cache-dir=" + dir, "--upstream-scheme=ftp"}},
 		{"negative max cache bytes", []string{"--cache-dir=" + dir, "--max-cache-bytes=-1"}},
 		{"negative tag ttl", []string{"--cache-dir=" + dir, "--tag-ttl=-1s"}},
+		{"unsupported remote cache scheme", []string{"--cache-dir=" + dir, "--remote-cache-url=s3://bucket/prefix"}},
+		{"invalid remote cache url", []string{"--cache-dir=" + dir, "--remote-cache-url=gs://"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,7 +113,7 @@ func TestNewHandlerValidation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parseFlags(%v): %v", tc.args, err)
 			}
-			if _, err := newHandler(opts); err == nil {
+			if _, err := newHandler(t.Context(), opts); err == nil {
 				t.Fatalf("newHandler(%s) succeeded, want error", tc.name)
 			}
 		})
@@ -117,7 +126,7 @@ func TestHealthzAndHandlerWiring(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseFlags: %v", err)
 		}
-		h, err := newHandler(opts)
+		h, err := newHandler(t.Context(), opts)
 		if err != nil {
 			t.Fatalf("newHandler: %v", err)
 		}
@@ -163,7 +172,7 @@ func TestHealthzAndHandlerWiring(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseFlags: %v", err)
 		}
-		h, err := newHandler(opts)
+		h, err := newHandler(t.Context(), opts)
 		if err != nil {
 			t.Fatalf("newHandler: %v", err)
 		}

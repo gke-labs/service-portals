@@ -26,23 +26,23 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gke-labs/service-portals/pkg/diskcache"
 	"github.com/gke-labs/service-portals/pkg/hfcache"
 	"github.com/gke-labs/service-portals/pkg/pullthrough"
+	"github.com/gke-labs/service-portals/pkg/pullthrough/cachestore"
 	"k8s.io/klog/v2"
 )
 
 type options struct {
 	listenAddr   string
 	allowedHosts string
-	cacheCfg     diskcache.Config
+	cacheCfg     cachestore.Config
 	hfCfg        hfcache.Config
 }
 
 func parseFlags(args []string, output io.Writer) (options, error) {
 	var opts options
 	opts.cacheCfg.InitDefaults()
-	opts.cacheCfg.Dir = "/cache"
+	opts.cacheCfg.Disk.Dir = "/cache"
 	opts.hfCfg.InitDefaults()
 
 	fs := flag.NewFlagSet("hfcache-service-portal", flag.ContinueOnError)
@@ -51,8 +51,7 @@ func parseFlags(args []string, output io.Writer) (options, error) {
 	}
 	klog.InitFlags(fs)
 	fs.StringVar(&opts.listenAddr, "listen-addr", ":8080", "Address to listen on")
-	fs.StringVar(&opts.cacheCfg.Dir, "cache-dir", opts.cacheCfg.Dir, "On-disk cache directory")
-	fs.Int64Var(&opts.cacheCfg.MaxBytes, "max-cache-bytes", opts.cacheCfg.MaxBytes, "Maximum on-disk cache size in bytes (0 disables eviction)")
+	opts.cacheCfg.AddFlags(fs)
 	fs.StringVar(&opts.allowedHosts, "allowed-hosts", "", "Comma-separated allowed upstream Hugging Face Hub hostnames (fail-closed if empty)")
 	fs.DurationVar(&opts.hfCfg.RefTTL, "ref-ttl", opts.hfCfg.RefTTL, "Cache TTL for mutable refs (branches, tags, PR refs)")
 	fs.StringVar(&opts.hfCfg.UpstreamScheme, "upstream-scheme", opts.hfCfg.UpstreamScheme, "Upstream Hugging Face Hub URL scheme (http or https)")
@@ -69,14 +68,14 @@ func newHandler(ctx context.Context, opts options) (http.Handler, error) {
 		return nil, fmt.Errorf("parsing --allowed-hosts: %w", err)
 	}
 
-	cache, err := diskcache.New(opts.cacheCfg)
+	store, err := cachestore.New(ctx, opts.cacheCfg)
 	if err != nil {
-		return nil, fmt.Errorf("initializing disk cache: %w", err)
+		return nil, fmt.Errorf("initializing cache store: %w", err)
 	}
 
 	hfCfg := opts.hfCfg
 	hfCfg.AllowedHosts = allowed
-	hfCfg.Store = pullthrough.DiskStore(cache)
+	hfCfg.Store = store
 	hfHandler, err := hfcache.NewHandler(hfCfg)
 	if err != nil {
 		return nil, fmt.Errorf("initializing hfcache handler: %w", err)
@@ -130,7 +129,7 @@ func run(ctx context.Context) error {
 	log := klog.FromContext(ctx)
 	errCh := make(chan error, 1)
 	go func() {
-		log.Info("hfcache-service-portal listening", "addr", opts.listenAddr, "cacheDir", opts.cacheCfg.Dir)
+		log.Info("hfcache-service-portal listening", "addr", opts.listenAddr, "cacheDir", opts.cacheCfg.Disk.Dir, "remoteCacheURL", opts.cacheCfg.RemoteURL)
 		errCh <- srv.ListenAndServe()
 	}()
 

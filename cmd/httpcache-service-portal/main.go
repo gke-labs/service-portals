@@ -27,23 +27,23 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gke-labs/service-portals/pkg/diskcache"
 	"github.com/gke-labs/service-portals/pkg/httpcache"
 	"github.com/gke-labs/service-portals/pkg/pullthrough"
+	"github.com/gke-labs/service-portals/pkg/pullthrough/cachestore"
 )
 
 type options struct {
 	listenAddr     string
 	allowedHosts   string
 	plainHTTPHosts string
-	cacheCfg       diskcache.Config
+	cacheCfg       cachestore.Config
 	httpCfg        httpcache.Config
 }
 
 func parseFlags(args []string, output io.Writer) (options, error) {
 	var opts options
 	opts.cacheCfg.InitDefaults()
-	opts.cacheCfg.Dir = "/cache"
+	opts.cacheCfg.Disk.Dir = "/cache"
 	opts.httpCfg.InitDefaults()
 
 	fs := flag.NewFlagSet("httpcache-service-portal", flag.ContinueOnError)
@@ -51,8 +51,7 @@ func parseFlags(args []string, output io.Writer) (options, error) {
 		fs.SetOutput(output)
 	}
 	fs.StringVar(&opts.listenAddr, "listen-addr", ":8080", "Address to listen on")
-	fs.StringVar(&opts.cacheCfg.Dir, "cache-dir", opts.cacheCfg.Dir, "On-disk cache directory")
-	fs.Int64Var(&opts.cacheCfg.MaxBytes, "max-cache-bytes", opts.cacheCfg.MaxBytes, "Maximum on-disk cache size in bytes (0 disables eviction)")
+	opts.cacheCfg.AddFlags(fs)
 	fs.Int64Var(&opts.httpCfg.MaxObjectBytes, "max-object-bytes", opts.httpCfg.MaxObjectBytes, "Maximum size in bytes of a single cached object (0 bounds by max cache size)")
 	fs.StringVar(&opts.allowedHosts, "allowed-hosts", "", "Comma-separated allowed upstream hostnames (fail-closed if empty)")
 	fs.StringVar(&opts.plainHTTPHosts, "plain-http-hosts", "", "Comma-separated subset of allowed hosts served over plain http://")
@@ -61,7 +60,7 @@ func parseFlags(args []string, output io.Writer) (options, error) {
 	return opts, fs.Parse(args)
 }
 
-func newHandler(opts options) (http.Handler, error) {
+func newHandler(ctx context.Context, opts options) (http.Handler, error) {
 	var allowEntries []string
 	if opts.allowedHosts != "" {
 		allowEntries = []string{opts.allowedHosts}
@@ -79,15 +78,15 @@ func newHandler(opts options) (http.Handler, error) {
 		}
 	}
 
-	cache, err := diskcache.New(opts.cacheCfg)
+	store, err := cachestore.New(ctx, opts.cacheCfg)
 	if err != nil {
-		return nil, fmt.Errorf("initializing disk cache: %w", err)
+		return nil, fmt.Errorf("initializing cache store: %w", err)
 	}
 
 	httpCfg := opts.httpCfg
 	httpCfg.AllowedHosts = allowed
 	httpCfg.PlainHTTPHosts = plainHTTP
-	httpCfg.Store = pullthrough.DiskStore(cache)
+	httpCfg.Store = store
 	cacheHandler, err := httpcache.NewHandler(httpCfg)
 	if err != nil {
 		return nil, fmt.Errorf("initializing httpcache handler: %w", err)
@@ -126,7 +125,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 
-	handler, err := newHandler(opts)
+	handler, err := newHandler(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -151,7 +150,7 @@ func run(ctx context.Context) error {
 		}
 	}()
 
-	log.Printf("httpcache-service-portal listening on %s (cache: %s)", opts.listenAddr, opts.cacheCfg.Dir)
+	log.Printf("httpcache-service-portal listening on %s (cache: %s, remote: %q)", opts.listenAddr, opts.cacheCfg.Disk.Dir, opts.cacheCfg.RemoteURL)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
