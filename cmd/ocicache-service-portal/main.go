@@ -75,7 +75,7 @@ func newHandler(opts options) (http.Handler, error) {
 
 	ociCfg := opts.ociCfg
 	ociCfg.AllowedHosts = allowed
-	ociCfg.Cache = cache
+	ociCfg.Store = pullthrough.DiskStore(cache)
 	ociHandler, err := ocicache.NewHandler(ociCfg)
 	if err != nil {
 		return nil, fmt.Errorf("initializing ocicache handler: %w", err)

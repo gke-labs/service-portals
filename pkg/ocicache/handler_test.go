@@ -77,7 +77,7 @@ func newTestEnv(t *testing.T, allow []string, hosts map[string]http.Handler, cus
 	if err != nil {
 		t.Fatalf("diskcache.New: %v", err)
 	}
-	cfg.Cache = cache
+	cfg.Store = pullthrough.DiskStore(cache)
 
 	h, err := NewHandler(cfg)
 	if err != nil {
@@ -165,7 +165,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		name   string
 		mutate func(*Config)
 	}{
-		{"nil cache", func(c *Config) { c.Cache = nil }},
+		{"nil store", func(c *Config) { c.Store = nil }},
 		{"nil allowlist", func(c *Config) { c.AllowedHosts = nil }},
 		{"invalid scheme", func(c *Config) { c.UpstreamScheme = "ftp" }},
 		{"empty scheme", func(c *Config) { c.UpstreamScheme = "" }},
@@ -175,7 +175,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var c Config
 			c.InitDefaults()
-			c.Cache = cache
+			c.Store = pullthrough.DiskStore(cache)
 			c.AllowedHosts = allowed
 			tc.mutate(&c)
 			if _, err := NewHandler(c); err == nil {
@@ -469,12 +469,10 @@ func TestDigestManifestImmutableCaching(t *testing.T) {
 		t.Fatalf("upstream hits = %d, want 1", hits.Load())
 	}
 
-	var meta entryMeta
-	entry, err := env.handler.cache.OpenFramed(cacheKey(routeDigestManifest, "registry.example.com", path, nil), &meta)
-	if err != nil {
-		t.Fatalf("OpenFramed: %v", err)
+	var meta pullthrough.Meta
+	if _, err := env.handler.cfg.Store.Stat(t.Context(), cacheKey(routeDigestManifest, "registry.example.com", path, nil), &meta); err != nil {
+		t.Fatalf("Stat: %v", err)
 	}
-	_ = entry.Close()
 	for _, forbidden := range []string{"Connection", "Keep-Alive", "X-Hop-Secret", "Content-Length", "Content-Range", "Accept-Ranges"} {
 		if meta.Headers.Get(forbidden) != "" {
 			t.Fatalf("framed metadata unexpectedly stored %q = %q", forbidden, meta.Headers.Get(forbidden))
