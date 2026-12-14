@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -27,44 +29,93 @@ import (
 	"time"
 
 	"github.com/gke-labs/service-portals/pkg/goproxy"
+	"github.com/gke-labs/service-portals/pkg/pullthrough/cachestore"
 )
 
-func main() {
-	var cfg goproxy.Config
-	cfg.InitDefaults()
+type options struct {
+	listenAddr string
+	cacheCfg   cachestore.Config
+	proxyCfg   goproxy.Config
+}
 
-	listenAddr := flag.String("listen-addr", ":8080", "Address to listen on")
-	flag.StringVar(&cfg.UpstreamURL, "upstream-url", cfg.UpstreamURL, "Upstream Go module proxy URL")
-	flag.StringVar(&cfg.CacheDir, "cache-dir", filepath.Join(os.TempDir(), "goproxy-cache"), "On-disk cache directory")
-	flag.DurationVar(&cfg.MutableTTL, "mutable-ttl", cfg.MutableTTL, "Cache TTL for mutable endpoints (/@v/list, /@latest)")
-	flag.Int64Var(&cfg.MaxCacheBytes, "max-cache-bytes", cfg.MaxCacheBytes, "Maximum on-disk cache size in bytes (0 disables eviction)")
-	flag.Parse()
+func parseFlags(args []string, output io.Writer) (options, error) {
+	var opts options
+	opts.cacheCfg.InitDefaults()
+	opts.cacheCfg.Disk.Dir = filepath.Join(os.TempDir(), "goproxy-cache")
+	opts.proxyCfg.InitDefaults()
 
-	handler, err := goproxy.NewHandler(cfg)
+	fs := flag.NewFlagSet("goproxy-cache", flag.ContinueOnError)
+	if output != nil {
+		fs.SetOutput(output)
+	}
+	fs.StringVar(&opts.listenAddr, "listen-addr", ":8080", "Address to listen on")
+	fs.StringVar(&opts.proxyCfg.UpstreamURL, "upstream-url", opts.proxyCfg.UpstreamURL, "Upstream Go module proxy URL")
+	opts.cacheCfg.AddFlags(fs)
+	fs.DurationVar(&opts.proxyCfg.MutableTTL, "mutable-ttl", opts.proxyCfg.MutableTTL, "Cache TTL for mutable endpoints (/@v/list, /@latest)")
+	return opts, fs.Parse(args)
+}
+
+func newHandler(ctx context.Context, opts options) (http.Handler, error) {
+	store, err := cachestore.New(ctx, opts.cacheCfg)
 	if err != nil {
-		log.Fatal(err)
+		return nil, fmt.Errorf("initializing cache store: %w", err)
+	}
+	cfg := opts.proxyCfg
+	cfg.Store = store
+	return goproxy.NewHandler(cfg)
+}
+
+func run(ctx context.Context, args []string) error {
+	opts, err := parseFlags(args, os.Stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	handler, err := newHandler(ctx, opts)
+	if err != nil {
+		return err
 	}
 
 	srv := &http.Server{
-		Addr:              *listenAddr,
+		Addr:              opts.listenAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	shutdownDone := make(chan error, 1)
+	serveDone := make(chan struct{})
+	defer close(serveDone)
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			log.Printf("goproxy-cache shutdown error: %v", err)
+		select {
+		case <-ctx.Done():
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			shutdownDone <- srv.Shutdown(shutdownCtx)
+		case <-serveDone:
 		}
 	}()
 
-	log.Printf("goproxy-cache listening on %s -> %s (cache: %s)", *listenAddr, cfg.UpstreamURL, cfg.CacheDir)
+	log.Printf("goproxy-cache listening on %s -> %s (cache: %s, remote: %q)", opts.listenAddr, opts.proxyCfg.UpstreamURL, opts.cacheCfg.Disk.Dir, opts.cacheCfg.RemoteURL)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	if ctx.Err() != nil {
+		if err := <-shutdownDone; err != nil {
+			return fmt.Errorf("shutting down server: %w", err)
+		}
+	}
+	return nil
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := run(ctx, os.Args[1:])
+	stop()
+	if err != nil {
 		log.Fatal(err)
 	}
 }

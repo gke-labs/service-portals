@@ -27,22 +27,22 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gke-labs/service-portals/pkg/diskcache"
 	"github.com/gke-labs/service-portals/pkg/ocicache"
 	"github.com/gke-labs/service-portals/pkg/pullthrough"
+	"github.com/gke-labs/service-portals/pkg/pullthrough/cachestore"
 )
 
 type options struct {
 	listenAddr   string
 	allowedHosts string
-	cacheCfg     diskcache.Config
+	cacheCfg     cachestore.Config
 	ociCfg       ocicache.Config
 }
 
 func parseFlags(args []string, output io.Writer) (options, error) {
 	var opts options
 	opts.cacheCfg.InitDefaults()
-	opts.cacheCfg.Dir = "/cache"
+	opts.cacheCfg.Disk.Dir = "/cache"
 	opts.ociCfg.InitDefaults()
 
 	fs := flag.NewFlagSet("ocicache-service-portal", flag.ContinueOnError)
@@ -50,15 +50,14 @@ func parseFlags(args []string, output io.Writer) (options, error) {
 		fs.SetOutput(output)
 	}
 	fs.StringVar(&opts.listenAddr, "listen-addr", ":8080", "Address to listen on")
-	fs.StringVar(&opts.cacheCfg.Dir, "cache-dir", opts.cacheCfg.Dir, "On-disk cache directory")
-	fs.Int64Var(&opts.cacheCfg.MaxBytes, "max-cache-bytes", opts.cacheCfg.MaxBytes, "Maximum on-disk cache size in bytes (0 disables eviction)")
+	opts.cacheCfg.AddFlags(fs)
 	fs.StringVar(&opts.allowedHosts, "allowed-hosts", "", "Comma-separated allowed upstream OCI registry hostnames (fail-closed if empty)")
 	fs.DurationVar(&opts.ociCfg.TagTTL, "tag-ttl", opts.ociCfg.TagTTL, "Cache TTL for mutable tag manifests")
 	fs.StringVar(&opts.ociCfg.UpstreamScheme, "upstream-scheme", opts.ociCfg.UpstreamScheme, "Upstream OCI registry URL scheme (http or https)")
 	return opts, fs.Parse(args)
 }
 
-func newHandler(opts options) (http.Handler, error) {
+func newHandler(ctx context.Context, opts options) (http.Handler, error) {
 	var allowEntries []string
 	if opts.allowedHosts != "" {
 		allowEntries = []string{opts.allowedHosts}
@@ -68,14 +67,14 @@ func newHandler(opts options) (http.Handler, error) {
 		return nil, fmt.Errorf("parsing --allowed-hosts: %w", err)
 	}
 
-	cache, err := diskcache.New(opts.cacheCfg)
+	store, err := cachestore.New(ctx, opts.cacheCfg)
 	if err != nil {
-		return nil, fmt.Errorf("initializing disk cache: %w", err)
+		return nil, fmt.Errorf("initializing cache store: %w", err)
 	}
 
 	ociCfg := opts.ociCfg
 	ociCfg.AllowedHosts = allowed
-	ociCfg.Store = pullthrough.DiskStore(cache)
+	ociCfg.Store = store
 	ociHandler, err := ocicache.NewHandler(ociCfg)
 	if err != nil {
 		return nil, fmt.Errorf("initializing ocicache handler: %w", err)
@@ -114,7 +113,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 
-	handler, err := newHandler(opts)
+	handler, err := newHandler(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -128,7 +127,7 @@ func run(ctx context.Context, args []string) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("ocicache-service-portal listening on %s (cache: %s)", opts.listenAddr, opts.cacheCfg.Dir)
+		log.Printf("ocicache-service-portal listening on %s (cache: %s, remote: %q)", opts.listenAddr, opts.cacheCfg.Disk.Dir, opts.cacheCfg.RemoteURL)
 		errCh <- srv.ListenAndServe()
 	}()
 
