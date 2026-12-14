@@ -20,36 +20,10 @@ import (
 	"net"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"k8s.io/klog/v2"
 )
-
-// ParsePeerIndex parses the peer interface index (@if<idx>) from "ip -o link show" output.
-func ParsePeerIndex(output string) (int, error) {
-	for _, line := range strings.Split(output, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		nameField := strings.TrimSuffix(fields[1], ":")
-		if nameField == "lo" || strings.HasPrefix(nameField, "lo@") {
-			continue
-		}
-		if idx := strings.Index(nameField, "@if"); idx != -1 {
-			pIdxStr := nameField[idx+3:]
-			if pIdx, err := strconv.Atoi(pIdxStr); err == nil && pIdx > 0 {
-				return pIdx, nil
-			}
-		}
-	}
-	return 0, fmt.Errorf("no peer interface found in ip link output")
-}
 
 // ParsePodIPv4 extracts the first non-loopback IPv4 address from "ip -o -4 addr show" output.
 func ParsePodIPv4(output string) string {
@@ -88,8 +62,10 @@ func ParsePodIPv6(output string) string {
 	return ""
 }
 
-// DiscoverPodIPs extracts pod IPv4 and IPv6 addresses from podIPs or from the netns via nsenter.
-func DiscoverPodIPs(ctx context.Context, podIPs []string, netnsPath string) (string, string, error) {
+// DiscoverPodIPs extracts pod IPv4 and IPv6 addresses from podIPs, falling back
+// to nsenter only for missing address families (and skipping IPv6 nsenter when
+// discoverIPv6 is false).
+func DiscoverPodIPs(ctx context.Context, podIPs []string, netnsPath string, discoverIPv6 bool) (string, string, error) {
 	log := klog.FromContext(ctx)
 	var podIPv4, podIPv6 string
 	for _, s := range podIPs {
@@ -102,25 +78,31 @@ func DiscoverPodIPs(ctx context.Context, podIPs []string, netnsPath string) (str
 		}
 	}
 
-	if (podIPv4 == "" || podIPv6 == "") && netnsPath != "" {
-		if podIPv4 == "" {
-			ipCmd := exec.Command("nsenter", "--net="+netnsPath, "ip", "-o", "-4", "addr", "show")
-			if ipOut, err := ipCmd.CombinedOutput(); err != nil {
-				log.Error(err, "Could not determine pod IPv4 via nsenter", "output", string(ipOut))
-				return "", "", fmt.Errorf("nsenter ip -o -4 addr show: %w (output: %s)", err, ipOut)
-			} else {
-				podIPv4 = ParsePodIPv4(string(ipOut))
-			}
-		}
-		if podIPv6 == "" {
-			ipCmd := exec.Command("nsenter", "--net="+netnsPath, "ip", "-o", "-6", "addr", "show")
-			if ipOut, err := ipCmd.CombinedOutput(); err != nil {
-				log.Error(err, "Could not determine pod IPv6 via nsenter", "output", string(ipOut))
-				return "", "", fmt.Errorf("nsenter ip -o -6 addr show: %w (output: %s)", err, ipOut)
-			} else {
-				podIPv6 = ParsePodIPv6(string(ipOut))
-			}
-		}
+	needV4 := podIPv4 == ""
+	needV6 := discoverIPv6 && podIPv6 == ""
+	if (!needV4 && !needV6) || netnsPath == "" {
+		return podIPv4, podIPv6, nil
+	}
+
+	args := []string{"--net=" + netnsPath, "ip", "-o"}
+	switch {
+	case needV4 && !needV6:
+		args = append(args, "-4")
+	case !needV4 && needV6:
+		args = append(args, "-6")
+	}
+	args = append(args, "addr", "show")
+
+	ipOut, err := exec.CommandContext(ctx, "nsenter", args...).CombinedOutput()
+	if err != nil {
+		log.Error(err, "Could not determine pod IPs via nsenter", "args", args, "output", string(ipOut))
+		return "", "", fmt.Errorf("nsenter %s: %w (output: %s)", strings.Join(args[1:], " "), err, ipOut)
+	}
+	if needV4 {
+		podIPv4 = ParsePodIPv4(string(ipOut))
+	}
+	if needV6 {
+		podIPv6 = ParsePodIPv6(string(ipOut))
 	}
 	return podIPv4, podIPv6, nil
 }
@@ -149,60 +131,61 @@ func DiscoverNodeIPv6() string {
 	return ""
 }
 
-// ParseHostInterfaceFromHostLinks matches a host-side interface to a pod's network namespace link.
-func ParseHostInterfaceFromHostLinks(output, netnsBasename string) string {
+// parseHostLinks maps each "link-netns <name>" entry in "ip -o link show" output
+// to its host-side interface name.
+func parseHostLinks(output string) map[string]string {
+	links := make(map[string]string)
 	for _, line := range strings.Split(output, "\n") {
-		if strings.Contains(line, "link-netns "+netnsBasename) {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				rawName := strings.TrimSuffix(fields[1], ":")
-				if atIdx := strings.Index(rawName, "@"); atIdx != -1 {
-					rawName = rawName[:atIdx]
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		rawName := strings.TrimSuffix(fields[1], ":")
+		if atIdx := strings.Index(rawName, "@"); atIdx != -1 {
+			rawName = rawName[:atIdx]
+		}
+		if rawName == "" || rawName == "lo" {
+			continue
+		}
+		for i := 2; i < len(fields)-1; i++ {
+			if fields[i] == "link-netns" && fields[i+1] != "" {
+				if _, exists := links[fields[i+1]]; !exists {
+					links[fields[i+1]] = rawName
 				}
-				if rawName != "" && rawName != "lo" {
-					return rawName
-				}
+				break
 			}
 		}
 	}
-	return ""
+	return links
 }
 
-// FindHostInterface discovers the host-side peer interface and pod IPv4 address for a container netns.
-func FindHostInterface(ctx context.Context, podIPs []string, netnsPath string) (string, string, error) {
-	log := klog.FromContext(ctx)
-
-	cmd := exec.Command("nsenter", "--net="+netnsPath, "ip", "-o", "link", "show")
-	out, err := cmd.CombinedOutput()
+// ListHostLinks snapshots host-side interfaces linked to named network namespaces
+// via a single "ip -o link show" invocation, keyed by netns basename.
+func ListHostLinks(ctx context.Context) (map[string]string, error) {
+	out, err := exec.CommandContext(ctx, "ip", "-o", "link", "show").CombinedOutput()
 	if err != nil {
-		return "", "", fmt.Errorf("nsenter ip link show: %w (output: %s)", err, out)
+		return nil, fmt.Errorf("ip -o link show: %w (output: %s)", err, out)
 	}
+	return parseHostLinks(string(out)), nil
+}
 
-	var hostIface string
-	if peerIndex, err := ParsePeerIndex(string(out)); err == nil && peerIndex > 0 {
-		if iface, err := net.InterfaceByIndex(peerIndex); err == nil && iface.Name != "" {
-			hostIface = iface.Name
-		}
-	}
-
-	if hostIface == "" {
-		base := filepath.Base(netnsPath)
-		hCmd := exec.Command("ip", "-o", "link", "show")
-		hOut, err := hCmd.CombinedOutput()
+// FindHostInterface discovers the host-side peer interface for a container netns
+// by matching "link-netns <netnsBasename>" in hostLinks (fetching a fresh
+// "ip -o link show" snapshot via ListHostLinks when hostLinks is nil).
+func FindHostInterface(ctx context.Context, netnsPath string, hostLinks map[string]string) (string, error) {
+	if hostLinks == nil {
+		var err error
+		hostLinks, err = ListHostLinks(ctx)
 		if err != nil {
-			log.V(1).Info("Host ip link show fallback query failed", "err", err)
-		} else {
-			hostIface = ParseHostInterfaceFromHostLinks(string(hOut), base)
+			return "", err
 		}
 	}
 
-	if hostIface == "" {
-		return "", "", fmt.Errorf("could not identify host-side interface for netns %s", netnsPath)
+	if base := filepath.Base(netnsPath); base != "" && base != "." && base != "/" {
+		if hostIface := hostLinks[base]; hostIface != "" {
+			return hostIface, nil
+		}
 	}
 
-	podIPv4, _, err := DiscoverPodIPs(ctx, podIPs, netnsPath)
-	if err != nil {
-		return "", "", err
-	}
-	return hostIface, podIPv4, nil
+	return "", fmt.Errorf("could not identify host-side interface for netns %s", netnsPath)
 }

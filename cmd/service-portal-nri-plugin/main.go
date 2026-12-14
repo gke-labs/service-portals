@@ -164,14 +164,6 @@ func (p *portalPlugin) validateRuntime(pod *api.PodSandbox) error {
 	return nil
 }
 
-func (p *portalPlugin) findHostInterface(ctx context.Context, pod *api.PodSandbox, netnsPath string) (string, string, error) {
-	var ips []string
-	if pod != nil {
-		ips = pod.Ips
-	}
-	return networking.FindHostInterface(ctx, ips, netnsPath)
-}
-
 func (p *portalPlugin) findNetnsPath(pod *api.PodSandbox) (string, error) {
 	if pod == nil || pod.Linux == nil {
 		return "", fmt.Errorf("pod %s has no Linux configuration (no network namespace entry)", podID(pod))
@@ -661,7 +653,7 @@ func buildPodInfo(pod *api.PodSandbox, state podNetworkState) portals.PodInfo {
 	}
 }
 
-func (p *portalPlugin) resolvePodNetwork(ctx context.Context, pod *api.PodSandbox) (podNetworkState, error) {
+func (p *portalPlugin) resolvePodNetwork(ctx context.Context, pod *api.PodSandbox, hostLinks map[string]string) (podNetworkState, error) {
 	log := klog.FromContext(ctx)
 	runtimeClass := getRuntimeClass(pod)
 	if err := p.validateRuntime(pod); err != nil {
@@ -673,7 +665,7 @@ func (p *portalPlugin) resolvePodNetwork(ctx context.Context, pod *api.PodSandbo
 		return podNetworkState{}, fmt.Errorf("unable to determine netns path for pod %s: %w", podID(pod), err)
 	}
 
-	hostIface, _, err := p.findHostInterface(ctx, pod, netnsPath)
+	hostIface, err := networking.FindHostInterface(ctx, netnsPath, hostLinks)
 	if err != nil {
 		return podNetworkState{}, fmt.Errorf("unable to find host interface for pod %s: %w", podID(pod), err)
 	}
@@ -682,7 +674,7 @@ func (p *portalPlugin) resolvePodNetwork(ctx context.Context, pod *api.PodSandbo
 	if pod != nil {
 		ips = pod.Ips
 	}
-	podIPv4, podIPv6, err := networking.DiscoverPodIPs(ctx, ips, netnsPath)
+	podIPv4, podIPv6, err := networking.DiscoverPodIPs(ctx, ips, netnsPath, p.cfg.proxyHostV6 != "")
 	if err != nil {
 		log.Error(err, "Failed to discover pod IPs", "pod", podID(pod))
 		return podNetworkState{}, fmt.Errorf("discover pod IPs for %s: %w", podID(pod), err)
@@ -701,7 +693,7 @@ func (p *portalPlugin) configurePod(ctx context.Context, pod *api.PodSandbox) er
 	log := klog.FromContext(ctx)
 	log.Info("Configuring pod sandbox", "pod", podID(pod), "id", pod.Id)
 
-	state, err := p.resolvePodNetwork(ctx, pod)
+	state, err := p.resolvePodNetwork(ctx, pod, nil)
 	if err != nil {
 		return err
 	}
@@ -747,7 +739,7 @@ func (p *portalPlugin) cleanupPod(ctx context.Context, pod *api.PodSandbox) erro
 		if err != nil {
 			log.Error(err, "Could not resolve netns path during cleanup", "pod", podID(pod))
 		} else {
-			iface, _, err := p.findHostInterface(ctx, pod, netnsPath)
+			iface, err := networking.FindHostInterface(ctx, netnsPath, nil)
 			if err != nil {
 				log.Error(err, "Could not find host interface during cleanup", "pod", podID(pod))
 			} else {
@@ -800,6 +792,7 @@ func (p *portalPlugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, 
 	var resolved []resolvedPod
 	var v4Ifaces []string
 	var v6Ifaces []string
+	var hostLinks map[string]string
 
 	p.mu.Lock()
 	p.activePods = make(map[string]portals.PodInfo)
@@ -809,8 +802,18 @@ func (p *portalPlugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, 
 		if !p.matchesPod(pod) {
 			continue
 		}
+		// Snapshot host "ip -o link show" once per Synchronize batch so all
+		// matched pods resolve their veth interface from a single host link query.
+		if hostLinks == nil {
+			var err error
+			hostLinks, err = networking.ListHostLinks(ctx)
+			if err != nil {
+				log.Error(err, "Failed to list host network interfaces during Synchronize")
+				return nil, fmt.Errorf("list host network interfaces: %w", err)
+			}
+		}
 		log.Info("Synchronizing existing intercepted pod sandbox", "pod", podID(pod), "id", pod.Id)
-		state, err := p.resolvePodNetwork(ctx, pod)
+		state, err := p.resolvePodNetwork(ctx, pod, hostLinks)
 		if err != nil {
 			log.Error(err, "Error synchronizing rules for pod", "pod", podID(pod))
 			syncErrors = append(syncErrors, fmt.Errorf("pod %s: %w", podID(pod), err))

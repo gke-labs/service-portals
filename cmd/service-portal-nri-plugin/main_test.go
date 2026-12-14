@@ -807,9 +807,8 @@ func TestConfigurePodDualStack(t *testing.T) {
 		},
 	}
 
-	// Mock findHostInterface
 	hostIface := "veth-dual"
-	podIPv4, podIPv6, err := networking.DiscoverPodIPs(t.Context(), pod.Ips, "")
+	podIPv4, podIPv6, err := networking.DiscoverPodIPs(t.Context(), pod.Ips, "", true)
 	if err != nil {
 		t.Fatalf("unexpected DiscoverPodIPs error: %v", err)
 	}
@@ -1045,4 +1044,57 @@ EOF
 	if err := runNetfilterRestore(saveBin, "nonexistent-iptables-restore", rules); err == nil {
 		t.Errorf("expected error when restore binary is missing")
 	}
+}
+
+func TestResolvePodNetwork(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("skipping network namespace test on non-linux OS")
+	}
+
+	netnsPath := filepath.Join(t.TempDir(), "cni-pod-1")
+	if err := os.WriteFile(netnsPath, nil, 0o600); err != nil {
+		t.Fatalf("write fake netns file: %v", err)
+	}
+	hostLinks := map[string]string{"cni-pod-1": "veth-pod-1"}
+
+	makePod := func(ips []string) *api.PodSandbox {
+		return &api.PodSandbox{
+			Id:        "pod-1",
+			Namespace: "default",
+			Name:      "pod-1",
+			Ips:       ips,
+			Linux: &api.LinuxPodSandbox{
+				Namespaces: []*api.LinuxNamespace{{Type: "network", Path: netnsPath}},
+			},
+		}
+	}
+
+	t.Run("ipv4-only node resolves without nsenter", func(t *testing.T) {
+		p := &portalPlugin{cfg: pluginConfig{proxyHost: "192.168.1.10"}}
+		state, err := p.resolvePodNetwork(t.Context(), makePod([]string{"10.244.0.5"}), hostLinks)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if state.hostInterface != "veth-pod-1" || state.podIP != "10.244.0.5" || state.isDualStack {
+			t.Errorf("unexpected state: %+v", state)
+		}
+	})
+
+	t.Run("dual-stack node with both IPs resolves without nsenter", func(t *testing.T) {
+		p := &portalPlugin{cfg: pluginConfig{proxyHost: "192.168.1.10", proxyHostV6: "fd00:10:244::1"}}
+		state, err := p.resolvePodNetwork(t.Context(), makePod([]string{"10.244.0.5", "fd00:10:244::5"}), hostLinks)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if state.hostInterface != "veth-pod-1" || state.podIP != "10.244.0.5" || state.podIPv6 != "fd00:10:244::5" || !state.isDualStack {
+			t.Errorf("unexpected state: %+v", state)
+		}
+	})
+
+	t.Run("dual-stack node with missing pod IPv6 falls back to nsenter and fails closed", func(t *testing.T) {
+		p := &portalPlugin{cfg: pluginConfig{proxyHost: "192.168.1.10", proxyHostV6: "fd00:10:244::1"}}
+		if _, err := p.resolvePodNetwork(t.Context(), makePod([]string{"10.244.0.5"}), hostLinks); err == nil {
+			t.Fatalf("expected error when IPv6 nsenter discovery runs on non-netns file")
+		}
+	})
 }
