@@ -79,6 +79,7 @@ type Handler struct {
 	cfg     Config
 	client  *http.Client
 	handler http.Handler
+	ruleMux *http.ServeMux
 	now     func() time.Time
 	flights pullthrough.Singleflight[bool]
 }
@@ -101,9 +102,10 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}
 
 	h := &Handler{
-		cfg:    cfg,
-		client: pullthrough.NewClient(cfg.Client),
-		now:    time.Now,
+		cfg:     cfg,
+		client:  pullthrough.NewClient(cfg.Client),
+		ruleMux: newRuleMux(),
+		now:     time.Now,
 	}
 	h.handler = cfg.AllowedHosts.ReadOnlyMiddleware(http.HandlerFunc(h.serveAllowed))
 	return h, nil
@@ -121,7 +123,9 @@ func (h *Handler) serveAllowed(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.PlainHTTPHosts != nil && h.cfg.PlainHTTPHosts.Allowed(r.Host) {
 		scheme = "http"
 	}
-	target := targetURL(scheme, r.Host, r.URL.EscapedPath(), r.URL.RawQuery)
+	host := canonicalHost(scheme, r.Host)
+	escapedPath := r.URL.EscapedPath()
+	target := targetURL(scheme, host, escapedPath, r.URL.RawQuery)
 
 	// Bypass shared cache for authenticated requests (RFC 9111 §3.5).
 	if pullthrough.HasAuth(r) {
@@ -136,6 +140,8 @@ func (h *Handler) serveAllowed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rule := matchRule(h.ruleMux, host, escapedPath, r.URL.RawQuery)
+
 	// Forward only Accept and User-Agent on cache fills so Accept-Encoding,
 	// auth, Range, and conditional headers cannot leak into shared entries.
 	hdr := make(http.Header, 2)
@@ -147,7 +153,7 @@ func (h *Handler) serveAllowed(w http.ResponseWriter, r *http.Request) {
 
 	var handoff atomic.Pointer[directStream]
 	cached, err := h.flights.Do(r.Context(), target, func(fetchCtx context.Context) (bool, error) {
-		return h.fetchAndCache(fetchCtx, target, hdr, &handoff)
+		return h.fetchAndCache(fetchCtx, target, hdr, rule, &handoff)
 	})
 
 	// Atomically claim any handed-off stream and install leaderClosed so a late
@@ -211,7 +217,7 @@ func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key string
 // fetchAndCache fetches key from upstream (revalidating stale entries when
 // validators exist) and persists cacheable responses or hands off an unread
 // uncacheable/oversized response to the flight leader.
-func (h *Handler) fetchAndCache(ctx context.Context, key string, reqHeaders http.Header, handoff *atomic.Pointer[directStream]) (bool, error) {
+func (h *Handler) fetchAndCache(ctx context.Context, key string, reqHeaders http.Header, rule cacheRule, handoff *atomic.Pointer[directStream]) (bool, error) {
 	staleEntry, staleMeta, fresh := h.openStaleForRevalidation(ctx, key)
 	if fresh {
 		return true, nil
@@ -245,14 +251,14 @@ func (h *Handler) fetchAndCache(ctx context.Context, key string, reqHeaders http
 		return false, err
 	}
 	if resp.StatusCode == http.StatusNotModified && staleEntry != nil {
-		return h.refreshNotModified(ctx, key, staleEntry, staleMeta, resp.Header)
+		return h.refreshNotModified(ctx, key, staleEntry, staleMeta, resp, rule)
 	}
 	if staleEntry != nil {
 		closeLogged(ctx, staleEntry.Body)
 		staleEntry = nil
 	}
 
-	cached, canHandoff, err := h.writeResponse(ctx, key, resp)
+	cached, canHandoff, err := h.writeResponse(ctx, key, resp, rule)
 	if err != nil || cached || !canHandoff {
 		return cached, err
 	}
@@ -312,11 +318,11 @@ func newFillRequest(ctx context.Context, key string, reqHeaders http.Header, sta
 
 // refreshNotModified updates cached metadata and expiry after an upstream 304
 // Not Modified response without re-downloading the body.
-func (h *Handler) refreshNotModified(ctx context.Context, key string, staleEntry *pullthrough.Entry, staleMeta entryMeta, respHdr http.Header) (bool, error) {
-	// Check Vary and Cache-Control on 304 via Cacheable with a synthetic 200 status.
-	if pullthrough.Cacheable(&http.Response{StatusCode: http.StatusOK, Header: respHdr}) {
-		expiresAt, immutable := h.computeExpiry(respHdr)
-		refreshed := mergeMeta(staleMeta, respHdr, expiresAt, immutable)
+func (h *Handler) refreshNotModified(ctx context.Context, key string, staleEntry *pullthrough.Entry, staleMeta entryMeta, resp *http.Response, rule cacheRule) (bool, error) {
+	// Check Vary, Cache-Control, and rule invariants on 304 via rule.cacheable with a synthetic 200 status.
+	if rule.cacheable(&http.Response{StatusCode: http.StatusOK, Header: resp.Header, Request: resp.Request}) {
+		expiresAt, immutable := h.expiryFor(resp.Header, rule)
+		refreshed := mergeMeta(staleMeta, resp.Header, expiresAt, immutable)
 		if err := h.cfg.Store.Write(ctx, key, refreshed, staleEntry.Body, staleEntry.Size, h.now()); err != nil {
 			if errors.Is(err, diskcache.ErrTooLarge) {
 				return false, nil
@@ -329,12 +335,12 @@ func (h *Handler) refreshNotModified(ctx context.Context, key string, staleEntry
 
 // writeResponse persists a cacheable 200 OK response in Store while enforcing
 // MaxObjectBytes, reporting whether it was cached or remains unread for handoff.
-func (h *Handler) writeResponse(ctx context.Context, key string, resp *http.Response) (bool, bool, error) {
-	if !pullthrough.Cacheable(resp) || (h.cfg.MaxObjectBytes > 0 && resp.ContentLength > h.cfg.MaxObjectBytes) {
+func (h *Handler) writeResponse(ctx context.Context, key string, resp *http.Response, rule cacheRule) (bool, bool, error) {
+	if !rule.cacheable(resp) || (h.cfg.MaxObjectBytes > 0 && resp.ContentLength > h.cfg.MaxObjectBytes) {
 		return false, true, nil
 	}
 
-	expiresAt, immutable := h.computeExpiry(resp.Header)
+	expiresAt, immutable := h.expiryFor(resp.Header, rule)
 	limiter := &bodyLimiter{r: resp.Body, limit: h.cfg.MaxObjectBytes}
 	meta := mergeMeta(entryMeta{}, resp.Header, expiresAt, immutable)
 	err := h.cfg.Store.Write(ctx, key, meta, limiter, resp.ContentLength, h.now())
@@ -346,6 +352,13 @@ func (h *Handler) writeResponse(ctx context.Context, key string, resp *http.Resp
 	// return canHandoff=false to fall back to ProxyDirect; limiter.read == 0
 	// means Store rejected ContentLength up front and resp is still untouched.
 	return false, limiter.read == 0, nil
+}
+
+func (h *Handler) expiryFor(hdr http.Header, rule cacheRule) (time.Time, bool) {
+	if rule.immutable {
+		return time.Time{}, true
+	}
+	return h.computeExpiry(hdr)
 }
 
 // streamResponse copies non-hop-by-hop headers, status, and body from resp to w.
@@ -430,19 +443,24 @@ func mergeMeta(base entryMeta, hdr http.Header, expiresAt time.Time, immutable b
 	}
 }
 
-// targetURL builds the canonical upstream URL and cache key, normalizing host case and stripping default ports.
-func targetURL(scheme, rawHost, escapedPath, rawQuery string) string {
+// canonicalHost lowercases rawHost and strips the scheme's default port.
+func canonicalHost(scheme, rawHost string) string {
 	h := strings.ToLower(rawHost)
 	if host, port, ok := strings.Cut(h, ":"); ok && ((scheme == "https" && port == "443") || (scheme == "http" && port == "80")) {
-		h = host
+		return host
 	}
+	return h
+}
+
+// targetURL builds the canonical upstream URL and cache key from a canonical host.
+func targetURL(scheme, host, escapedPath, rawQuery string) string {
 	if !strings.HasPrefix(escapedPath, "/") {
 		escapedPath = "/" + escapedPath
 	}
 	if rawQuery != "" {
-		return scheme + "://" + h + escapedPath + "?" + rawQuery
+		return scheme + "://" + host + escapedPath + "?" + rawQuery
 	}
-	return scheme + "://" + h + escapedPath
+	return scheme + "://" + host + escapedPath
 }
 
 // bodyLimiter wraps an upstream body reader to enforce MaxObjectBytes during Store.Write.
