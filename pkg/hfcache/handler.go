@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package hfcache implements a pull-through HTTP cache handler for Hugging Face
-// Hub /resolve/ ref metadata on top of pkg/pullthrough.
+// Hub /resolve/ ref metadata and content-addressed blobs on top of pkg/pullthrough.
 package hfcache
 
 import (
@@ -38,7 +38,7 @@ type Config struct {
 	// AllowedHosts is the fail-closed host allowlist enforced by ReadOnlyMiddleware.
 	AllowedHosts *pullthrough.Allowlist
 
-	// Store persists cached ref metadata entries.
+	// Store persists cached ref metadata and content-addressed blob entries.
 	Store pullthrough.Store
 
 	// RefTTL controls how long mutable refs (branches, tags, PR refs) remain fresh.
@@ -66,11 +66,39 @@ type refMeta struct {
 	Headers http.Header `json:"headers,omitempty"`
 }
 
+type refMetaKey struct{}
+
+// blobStore wraps pullthrough.Store to overlay per-request sanitized ref headers
+// onto cached blob opens. Stored blobs carry empty metadata (cleared by
+// PrepareMeta) so identical content shared across paths or commits is reused
+// without cross-file Content-Type bleed or stale X-Repo-Commit values.
+type blobStore struct {
+	pullthrough.Store
+}
+
+// Open delegates to the underlying store and populates metaOut.Headers with the
+// request's resolved refMeta headers when serving via pullthrough.Fetcher.
+func (s blobStore) Open(ctx context.Context, key string, metaOut any) (*pullthrough.Entry, error) {
+	entry, err := s.Store.Open(ctx, key, metaOut)
+	if err != nil {
+		return nil, err
+	}
+
+	if ref, ok := ctx.Value(refMetaKey{}).(*refMeta); ok {
+		if meta, ok := metaOut.(*pullthrough.Meta); ok {
+			meta.Headers = ref.Headers
+		}
+	}
+
+	return entry, nil
+}
+
 // Handler is a Hugging Face Hub pull-through cache handler.
 type Handler struct {
 	cfg        Config
 	handler    http.Handler
 	client     *http.Client
+	fetcher    pullthrough.Fetcher
 	now        func() time.Time
 	refFlights pullthrough.Singleflight[*refMeta]
 }
@@ -93,10 +121,20 @@ func NewHandler(cfg Config) (*Handler, error) {
 		return nil, fmt.Errorf("ref TTL must be non-negative, got %v", cfg.RefTTL)
 	}
 
+	client := pullthrough.NewClient(cfg.Client)
 	h := &Handler{
 		cfg:    cfg,
-		client: pullthrough.NewClient(cfg.Client),
-		now:    time.Now,
+		client: client,
+		fetcher: pullthrough.Fetcher{
+			Store:  blobStore{Store: cfg.Store},
+			Client: client,
+			// Strip upstream CDN/Hub headers from persisted blob metadata; per-request
+			// sanitized headers from refMeta are overlaid in blobStore.Open instead.
+			PrepareMeta: func(m *pullthrough.Meta, _ *http.Response) {
+				m.Headers = nil
+			},
+		},
+		now: time.Now,
 	}
 	h.handler = cfg.AllowedHosts.ReadOnlyMiddleware(http.HandlerFunc(h.serveAllowed))
 	return h, nil
@@ -107,8 +145,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.handler.ServeHTTP(w, r)
 }
 
-// serveAllowed routes an allowlisted GET or HEAD request either to cached HEAD
-// ref resolution or directly to upstream via pullthrough.ProxyDirect.
+// serveAllowed routes an allowlisted GET or HEAD request to cached /resolve/
+// ref and blob serving, or directly to upstream via pullthrough.ProxyDirect.
 //
 // Requests are parsed directly with parseResolve rather than via http.ServeMux
 // because ServeMux cleans paths containing ".", "..", or "//" and emits
@@ -137,9 +175,9 @@ func (h *Handler) serveAllowed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Authenticated requests (private/gated repos) and GET requests bypass the
-	// shared ref cache and proxy directly so redirects and Hub headers are preserved.
-	if pullthrough.HasAuth(r) || r.Method != http.MethodHead {
+	// Authenticated requests (private/gated repos) bypass the shared cache and
+	// proxy directly so redirects and Hub headers are preserved.
+	if pullthrough.HasAuth(r) {
 		pullthrough.ProxyDirect(w, r, h.client, target, false)
 		return
 	}
@@ -163,9 +201,37 @@ func (h *Handler) serveAllowed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	meta := pullthrough.Meta{Headers: ref.Headers}
-	entry := pullthrough.Entry{Size: ref.Size}
-	pullthrough.ServeEntry(w, r, meta, entry)
+	if r.Method == http.MethodHead {
+		meta := pullthrough.Meta{Headers: ref.Headers}
+		entry := pullthrough.Entry{Size: ref.Size}
+		pullthrough.ServeEntry(w, r, meta, entry)
+		return
+	}
+
+	commit, ok := parseCommitSHA(ref.Headers.Get("X-Repo-Commit"))
+	if !ok {
+		pullthrough.ProxyDirect(w, r, h.client, target, false)
+		return
+	}
+
+	// Fetch blobs via the validated 40-hex commit-pinned URL rather than the
+	// caller's mutable ref URL so a moving branch cannot poison an immutable
+	// blob cache entry between HEAD resolution and GET download.
+	pinnedTarget := h.cfg.UpstreamScheme + "://" + host + "/" + repoPrefix + "/resolve/" + commit + "/" + filePath
+	key := blobCacheKey(host, repoPrefix, commit, filePath, strongETag(ref.Headers.Get("ETag")))
+	blobReq := r.WithContext(context.WithValue(r.Context(), refMetaKey{}, ref))
+	h.fetcher.Serve(w, blobReq, key, pinnedTarget)
+}
+
+// blobCacheKey builds an immutable content-addressed cache key scoped to host
+// and repository. When a strong ETag is present it keys by ETag so identical
+// files across commits or paths deduplicate; otherwise it falls back to the
+// validated commit SHA and file path.
+func blobCacheKey(host, repoPrefix, commit, filePath, etag string) string {
+	if etag != "" {
+		return "blob\x00etag\x00" + host + "\x00" + repoPrefix + "\x00" + etag
+	}
+	return "blob\x00commit\x00" + host + "\x00" + repoPrefix + "\x00" + commit + "\x00" + filePath
 }
 
 // resolveRef looks up cached metadata for a /resolve/ path or coalesces a single
