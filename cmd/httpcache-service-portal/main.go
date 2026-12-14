@@ -87,7 +87,7 @@ func newHandler(opts options) (http.Handler, error) {
 	httpCfg := opts.httpCfg
 	httpCfg.AllowedHosts = allowed
 	httpCfg.PlainHTTPHosts = plainHTTP
-	httpCfg.Cache = cache
+	httpCfg.Store = pullthrough.DiskStore(cache)
 	cacheHandler, err := httpcache.NewHandler(httpCfg)
 	if err != nil {
 		return nil, fmt.Errorf("initializing httpcache handler: %w", err)

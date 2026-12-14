@@ -20,9 +20,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gke-labs/service-portals/pkg/diskcache"
@@ -31,17 +32,8 @@ import (
 )
 
 const (
-	defaultTTL          = 5 * time.Minute
-	defaultFetchTimeout = 5 * time.Minute
-	maxTTLSeconds       = 100 * 365 * 24 * 3600
-)
-
-var (
-	errObjectTooLarge = errors.New("object exceeds max object bytes")
-	passRespHeaders   = []string{
-		"Accept-Ranges", "Cache-Control", "Content-Encoding", "Content-Length",
-		"Content-Range", "Content-Type", "ETag", "Last-Modified", "Retry-After", "WWW-Authenticate",
-	}
+	defaultTTL    = 5 * time.Minute
+	maxTTLSeconds = 100 * 365 * 24 * 3600
 )
 
 // Config configures the pull-through HTTP cache handler.
@@ -52,7 +44,7 @@ type Config struct {
 	UpstreamScheme string
 	AllowedHosts   *pullthrough.Allowlist
 	PlainHTTPHosts *pullthrough.Allowlist
-	Cache          *diskcache.Cache
+	Store          pullthrough.Store
 }
 
 // InitDefaults sets default configuration values.
@@ -63,39 +55,39 @@ func (c *Config) InitDefaults() {
 	c.UpstreamScheme = "https"
 }
 
+// entryMeta is the framed JSON metadata persisted in Store alongside a cached body.
 type entryMeta struct {
-	ContentType  string    `json:"content_type,omitempty"`
-	ETag         string    `json:"etag,omitempty"`
-	LastModified string    `json:"last_modified,omitempty"`
-	ExpiresAt    time.Time `json:"expires_at,omitempty"`
-	Immutable    bool      `json:"immutable,omitempty"`
+	pullthrough.Meta
+	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	Immutable bool      `json:"immutable,omitempty"`
 }
 
-type flight struct {
-	done       chan struct{}
-	directResp chan *http.Response
-	leaderDone chan struct{}
-	cached     bool
-	err        error
+// directStream carries an unread upstream response and its detached cancel func
+// from a Singleflight fill back to the flight leader so uncacheable, non-200,
+// or pre-rejected oversized responses stream without a second upstream GET.
+type directStream struct {
+	resp   *http.Response
+	cancel context.CancelFunc
 }
 
-// Handler is a pull-through HTTP cache backed by diskcache.
+// leaderClosed is swapped into the handoff pointer once the leader exits so a
+// racing fill sees the leader is gone and closes the upstream response itself.
+var leaderClosed = new(directStream)
+
+// Handler is a pull-through HTTP cache backed by pullthrough.Store.
 type Handler struct {
-	cfg          Config
-	client       *http.Client
-	handler      http.Handler
-	now          func() time.Time
-	fetchTimeout time.Duration
-
-	mu       sync.Mutex
-	inflight map[string]*flight
+	cfg     Config
+	client  *http.Client
+	handler http.Handler
+	now     func() time.Time
+	flights pullthrough.Singleflight[bool]
 }
 
 // NewHandler creates a new pull-through HTTP cache handler.
 // Callers should call cfg.InitDefaults() before overriding fields.
 func NewHandler(cfg Config) (*Handler, error) {
-	if cfg.Cache == nil {
-		return nil, errors.New("cache is required")
+	if cfg.Store == nil {
+		return nil, errors.New("cache store is required")
 	}
 	if cfg.AllowedHosts == nil {
 		return nil, errors.New("allowed hosts allowlist is required")
@@ -107,249 +99,259 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if cfg.DefaultTTL < 0 || cfg.MaxObjectBytes < 0 {
 		return nil, fmt.Errorf("default TTL (%v) and max object bytes (%d) must be non-negative", cfg.DefaultTTL, cfg.MaxObjectBytes)
 	}
+
 	h := &Handler{
-		cfg:          cfg,
-		client:       pullthrough.NewClient(cfg.Client),
-		now:          time.Now,
-		fetchTimeout: defaultFetchTimeout,
-		inflight:     make(map[string]*flight),
+		cfg:    cfg,
+		client: pullthrough.NewClient(cfg.Client),
+		now:    time.Now,
 	}
 	h.handler = cfg.AllowedHosts.ReadOnlyMiddleware(http.HandlerFunc(h.serveAllowed))
 	return h, nil
 }
 
+// ServeHTTP handles read-only HTTP requests forwarded with their original Host header.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.handler.ServeHTTP(w, r)
 }
 
+// serveAllowed routes an allowlisted GET or HEAD request through the shared
+// cache or directly to upstream via pullthrough.ProxyDirect.
 func (h *Handler) serveAllowed(w http.ResponseWriter, r *http.Request) {
 	scheme := h.cfg.UpstreamScheme
 	if h.cfg.PlainHTTPHosts != nil && h.cfg.PlainHTTPHosts.Allowed(r.Host) {
 		scheme = "http"
 	}
 	target := targetURL(scheme, r.Host, r.URL.EscapedPath(), r.URL.RawQuery)
+
 	// Bypass shared cache for authenticated requests (RFC 9111 §3.5).
-	if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
-		h.proxyDirect(w, r, target)
+	if pullthrough.HasAuth(r) {
+		pullthrough.ProxyDirect(w, r, h.client, target, true)
 		return
 	}
 	if h.serveCached(w, r, target, false) {
 		return
 	}
 	if r.Method == http.MethodHead {
-		h.proxyDirect(w, r, target)
+		pullthrough.ProxyDirect(w, r, h.client, target, true)
 		return
 	}
-	f, directResp, err := h.doFlight(r.Context(), target, r.Header.Clone())
-	if directResp != nil {
-		defer func() {
-			if err := directResp.Body.Close(); err != nil {
-				klog.FromContext(r.Context()).Error(err, "closing upstream body")
-			}
-		}()
-		streamResponse(w, r, directResp)
-		return
+
+	// Forward only Accept and User-Agent on cache fills so Accept-Encoding,
+	// auth, Range, and conditional headers cannot leak into shared entries.
+	hdr := make(http.Header, 2)
+	for _, k := range []string{"Accept", "User-Agent"} {
+		if v := r.Header.Values(k); len(v) > 0 {
+			hdr[k] = append([]string(nil), v...)
+		}
 	}
+
+	var handoff atomic.Pointer[directStream]
+	cached, err := h.flights.Do(r.Context(), target, func(fetchCtx context.Context) (bool, error) {
+		return h.fetchAndCache(fetchCtx, target, hdr, &handoff)
+	})
+
+	// Atomically claim any handed-off stream and install leaderClosed so a late
+	// fill (e.g. after client disconnect) cannot leave an unclosed response.
+	if d := handoff.Swap(leaderClosed); d != nil {
+		defer d.cancel()
+		if err == nil {
+			// Tie the detached upstream request context to the streaming client
+			// so client disconnects abort the upstream body read.
+			defer context.AfterFunc(r.Context(), d.cancel)()
+			streamResponse(w, r, d.resp)
+			return
+		}
+		closeLogged(r.Context(), d.resp.Body)
+	}
+
 	if err != nil {
-		if !errors.Is(err, context.Canceled) {
+		if r.Context().Err() == nil {
+			klog.FromContext(r.Context()).Error(err, "upstream fetch failed")
 			http.Error(w, "upstream fetch failed", http.StatusBadGateway)
 		}
 		return
 	}
-	if f.cached && h.serveCached(w, r, target, true) {
+
+	// Ignore TTL on the post-fill read so entries stored with ExpiresAt <= now
+	// (e.g. Cache-Control: no-cache or max-age=0) still serve this flight.
+	if cached && h.serveCached(w, r, target, true) {
 		return
 	}
-	h.proxyDirect(w, r, target)
+	pullthrough.ProxyDirect(w, r, h.client, target, true)
 }
 
-// serveCached serves key from diskcache if present and fresh (or when ignoreTTL is true), reporting whether it handled the request.
+// serveCached serves key from Store if present and fresh (or when ignoreTTL is true),
+// reporting whether it handled the request. HEAD hits use Store.Stat without opening the body.
 func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key string, ignoreTTL bool) bool {
 	var meta entryMeta
-	entry, err := h.cfg.Cache.OpenFramed(key, &meta)
+	var entry pullthrough.Entry
+	var err error
+	if r.Method == http.MethodHead {
+		entry, err = h.cfg.Store.Stat(r.Context(), key, &meta)
+	} else if e, openErr := h.cfg.Store.Open(r.Context(), key, &meta); openErr == nil {
+		defer closeLogged(r.Context(), e.Body)
+		entry = *e
+	} else {
+		err = openErr
+	}
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && r.Context().Err() == nil {
+			klog.FromContext(r.Context()).Error(err, "reading cache entry")
+		}
 		return false
 	}
-	defer func() {
-		if err := entry.Close(); err != nil {
-			klog.FromContext(r.Context()).Error(err, "closing cache entry")
-		}
-	}()
+
 	if !ignoreTTL && !meta.Immutable && !h.now().Before(meta.ExpiresAt) {
 		return false
 	}
-	setIfNonEmpty(w.Header(), "Content-Type", meta.ContentType)
-	setIfNonEmpty(w.Header(), "ETag", meta.ETag)
-	var modTime time.Time
-	if t, err := http.ParseTime(meta.LastModified); err == nil {
-		modTime = t
-	} else {
-		setIfNonEmpty(w.Header(), "Last-Modified", meta.LastModified)
-	}
-	http.ServeContent(w, r, "", modTime, entry.Body)
+	pullthrough.ServeEntry(w, r, meta.Meta, entry)
 	return true
 }
 
-// doFlight deduplicates concurrent upstream fetches for key and waits for the shared cache fill or a direct response handoff.
-func (h *Handler) doFlight(ctx context.Context, key string, reqHeaders http.Header) (*flight, *http.Response, error) {
-	h.mu.Lock()
-	f, ok := h.inflight[key]
-	var directCh <-chan *http.Response
-	if !ok {
-		f = &flight{done: make(chan struct{}), directResp: make(chan *http.Response), leaderDone: make(chan struct{})}
-		h.inflight[key] = f
-		directCh = f.directResp
-		defer close(f.leaderDone)
-		go func() {
-			defer func() {
-				h.mu.Lock()
-				delete(h.inflight, key)
-				h.mu.Unlock()
-				close(f.done)
-			}()
-			// Detach from leader cancellation so one client disconnect does not abort shared fetches.
-			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.fetchTimeout)
-			defer cancel()
-			h.fetchAndCache(fetchCtx, key, reqHeaders, f)
-		}()
-	}
-	h.mu.Unlock()
-	select {
-	case resp := <-directCh:
-		return f, resp, nil
-	case <-f.done:
-		return f, nil, f.err
-	case <-ctx.Done():
-		return nil, nil, ctx.Err()
-	}
-}
-
-// fetchAndCache fetches key from upstream (revalidating stale entries when possible) and caches the response or hands it off directly.
-func (h *Handler) fetchAndCache(ctx context.Context, key string, reqHeaders http.Header, f *flight) {
-	log := klog.FromContext(ctx)
-	var staleMeta entryMeta
-	staleEntry, err := h.cfg.Cache.OpenFramed(key, &staleMeta)
-	if err == nil {
-		if staleMeta.Immutable || h.now().Before(staleMeta.ExpiresAt) {
-			if err := staleEntry.Close(); err != nil {
-				log.Error(err, "closing cache entry")
-			}
-			f.cached = true
-			return
-		}
-		if staleMeta.ETag == "" && staleMeta.LastModified == "" {
-			if err := staleEntry.Close(); err != nil {
-				log.Error(err, "closing cache entry")
-			}
-			staleEntry = nil
-		}
+// fetchAndCache fetches key from upstream (revalidating stale entries when
+// validators exist) and persists cacheable responses or hands off an unread
+// uncacheable/oversized response to the flight leader.
+func (h *Handler) fetchAndCache(ctx context.Context, key string, reqHeaders http.Header, handoff *atomic.Pointer[directStream]) (bool, error) {
+	staleEntry, staleMeta, fresh := h.openStaleForRevalidation(ctx, key)
+	if fresh {
+		return true, nil
 	}
 	defer func() {
 		if staleEntry != nil {
-			if err := staleEntry.Close(); err != nil {
-				log.Error(err, "closing stale cache entry")
-			}
+			closeLogged(ctx, staleEntry.Body)
 		}
 	}()
 
-	req, err := newUpstreamRequest(ctx, http.MethodGet, key, reqHeaders, false)
+	// Detach reqCtx so a directly handed-off response outlives Singleflight's
+	// defer cancel(), while stopTimeout enforces the timeout until handoff.
+	reqCtx, reqCancel := context.WithCancel(context.WithoutCancel(ctx))
+	stopTimeout := context.AfterFunc(ctx, reqCancel)
+	var resp *http.Response
+	defer func() {
+		if reqCancel != nil {
+			stopTimeout()
+			if resp != nil {
+				closeLogged(ctx, resp.Body)
+			}
+			reqCancel()
+		}
+	}()
+
+	req, err := newFillRequest(reqCtx, key, reqHeaders, staleMeta)
 	if err != nil {
-		f.err = err
-		return
+		return false, err
 	}
-	if staleEntry != nil {
-		setIfNonEmpty(req.Header, "If-None-Match", staleMeta.ETag)
-		setIfNonEmpty(req.Header, "If-Modified-Since", staleMeta.LastModified)
-	}
-	resp, err := h.client.Do(req)
-	if err != nil {
-		f.err = err
-		return
+	if resp, err = h.client.Do(req); err != nil {
+		return false, err
 	}
 	if resp.StatusCode == http.StatusNotModified && staleEntry != nil {
-		if err := resp.Body.Close(); err != nil {
-			log.Error(err, "closing upstream body")
-		}
-		if expiresAt, immutable, ok := h.computeExpiry(resp.Header); ok {
-			refreshed := mergeMeta(staleMeta, resp.Header, expiresAt, immutable)
-			if err := h.cfg.Cache.WriteFramed(key, refreshed, staleEntry.Body, staleEntry.BodySize, h.now()); err != nil {
-				if !errors.Is(err, diskcache.ErrTooLarge) {
-					f.err = err
-				}
-				return
-			}
-		}
-		f.cached = true
-		return
+		return h.refreshNotModified(ctx, key, staleEntry, staleMeta, resp.Header)
 	}
 	if staleEntry != nil {
-		if err := staleEntry.Close(); err != nil {
-			log.Error(err, "closing stale cache entry")
-		}
+		closeLogged(ctx, staleEntry.Body)
 		staleEntry = nil
 	}
 
-	expiresAt, immutable, cacheable := h.computeExpiry(resp.Header)
-	if resp.StatusCode != http.StatusOK || !cacheable || (h.cfg.MaxObjectBytes > 0 && resp.ContentLength > h.cfg.MaxObjectBytes) {
-		handoffDirect(ctx, f, resp)
-		return
+	cached, canHandoff, err := h.writeResponse(ctx, key, resp)
+	if err != nil || cached || !canHandoff {
+		return cached, err
 	}
+
+	// !stopTimeout() means ctx expired and canceled reqCancel, aborting handoff.
+	if !stopTimeout() {
+		return false, ctx.Err()
+	}
+	// Transfer response/cancel ownership to the leader; clearing resp and
+	// reqCancel disables cleanup in defer. On CAS failure the leader already
+	// swapped in leaderClosed and exited, so defer cleans up instead.
+	if handoff.CompareAndSwap(nil, &directStream{resp, reqCancel}) {
+		resp, reqCancel = nil, nil
+	}
+	return false, nil
+}
+
+// openStaleForRevalidation checks Store inside the singleflight for an entry
+// that became fresh concurrently or is stale with validators for 304 revalidation.
+func (h *Handler) openStaleForRevalidation(ctx context.Context, key string) (*pullthrough.Entry, entryMeta, bool) {
+	var meta entryMeta
+	entry, err := h.cfg.Store.Open(ctx, key, &meta)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && ctx.Err() == nil {
+			klog.FromContext(ctx).Error(err, "reading cache entry before fill")
+		}
+		return nil, entryMeta{}, false
+	}
+
+	if meta.Immutable || h.now().Before(meta.ExpiresAt) {
+		closeLogged(ctx, entry.Body)
+		return nil, entryMeta{}, true
+	}
+	if meta.Headers.Get("ETag") == "" && meta.Headers.Get("Last-Modified") == "" {
+		closeLogged(ctx, entry.Body)
+		return nil, entryMeta{}, false
+	}
+	return entry, meta, false
+}
+
+// newFillRequest builds the upstream GET for a cache fill, attaching conditional
+// revalidation headers when staleMeta carries ETag or Last-Modified validators.
+func newFillRequest(ctx context.Context, key string, reqHeaders http.Header, staleMeta entryMeta) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, key, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header = reqHeaders
+	if etag := staleMeta.Headers.Get("ETag"); etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
+	if lm := staleMeta.Headers.Get("Last-Modified"); lm != "" {
+		req.Header.Set("If-Modified-Since", lm)
+	}
+	return req, nil
+}
+
+// refreshNotModified updates cached metadata and expiry after an upstream 304
+// Not Modified response without re-downloading the body.
+func (h *Handler) refreshNotModified(ctx context.Context, key string, staleEntry *pullthrough.Entry, staleMeta entryMeta, respHdr http.Header) (bool, error) {
+	// Check Vary and Cache-Control on 304 via Cacheable with a synthetic 200 status.
+	if pullthrough.Cacheable(&http.Response{StatusCode: http.StatusOK, Header: respHdr}) {
+		expiresAt, immutable := h.computeExpiry(respHdr)
+		refreshed := mergeMeta(staleMeta, respHdr, expiresAt, immutable)
+		if err := h.cfg.Store.Write(ctx, key, refreshed, staleEntry.Body, staleEntry.Size, h.now()); err != nil {
+			if errors.Is(err, diskcache.ErrTooLarge) {
+				return false, nil
+			}
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// writeResponse persists a cacheable 200 OK response in Store while enforcing
+// MaxObjectBytes, reporting whether it was cached or remains unread for handoff.
+func (h *Handler) writeResponse(ctx context.Context, key string, resp *http.Response) (bool, bool, error) {
+	if !pullthrough.Cacheable(resp) || (h.cfg.MaxObjectBytes > 0 && resp.ContentLength > h.cfg.MaxObjectBytes) {
+		return false, true, nil
+	}
+
+	expiresAt, immutable := h.computeExpiry(resp.Header)
 	limiter := &bodyLimiter{r: resp.Body, limit: h.cfg.MaxObjectBytes}
-	writeErr := h.cfg.Cache.WriteFramed(key, mergeMeta(entryMeta{}, resp.Header, expiresAt, immutable), limiter, resp.ContentLength, h.now())
-	tooLarge := errors.Is(writeErr, diskcache.ErrTooLarge) || errors.Is(writeErr, errObjectTooLarge)
-	if tooLarge && limiter.read == 0 {
-		handoffDirect(ctx, f, resp)
-		return
+	meta := mergeMeta(entryMeta{}, resp.Header, expiresAt, immutable)
+	err := h.cfg.Store.Write(ctx, key, meta, limiter, resp.ContentLength, h.now())
+	if !errors.Is(err, diskcache.ErrTooLarge) {
+		return err == nil, false, err
 	}
-	if err := resp.Body.Close(); err != nil {
-		log.Error(err, "closing upstream body")
-	}
-	if writeErr == nil {
-		f.cached = true
-	} else if !tooLarge {
-		f.err = writeErr
-	}
+
+	// A partially read oversized body (e.g. chunked) cannot be handed off, so
+	// return canHandoff=false to fall back to ProxyDirect; limiter.read == 0
+	// means Store rejected ContentLength up front and resp is still untouched.
+	return false, limiter.read == 0, nil
 }
 
-// handoffDirect passes resp to the flight leader for direct streaming, closing it if the leader has already returned.
-func handoffDirect(ctx context.Context, f *flight, resp *http.Response) {
-	select {
-	case f.directResp <- resp:
-	case <-f.leaderDone:
-		if err := resp.Body.Close(); err != nil {
-			klog.FromContext(ctx).Error(err, "closing upstream body")
-		}
-	}
-}
-
-// proxyDirect forwards r directly to target without using the cache.
-func (h *Handler) proxyDirect(w http.ResponseWriter, r *http.Request, target string) {
-	req, err := newUpstreamRequest(r.Context(), r.Method, target, r.Header, true)
-	if err != nil {
-		http.Error(w, "upstream request failed", http.StatusBadGateway)
-		return
-	}
-	resp, err := h.client.Do(req)
-	if err != nil {
-		if r.Context().Err() == nil {
-			http.Error(w, "upstream request failed", http.StatusBadGateway)
-		}
-		return
-	}
-	defer func() {
-		if err := resp.Body.Close(); err != nil {
-			klog.FromContext(r.Context()).Error(err, "closing upstream body")
-		}
-	}()
-	streamResponse(w, r, resp)
-}
-
-// streamResponse copies allowed response headers, status, and body from resp to w.
+// streamResponse copies non-hop-by-hop headers, status, and body from resp to w.
 func streamResponse(w http.ResponseWriter, r *http.Request, resp *http.Response) {
-	for _, k := range passRespHeaders {
-		for _, v := range resp.Header.Values(k) {
-			w.Header().Add(k, v)
-		}
-	}
+	defer closeLogged(r.Context(), resp.Body)
+	pullthrough.CopyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	if r.Method != http.MethodHead {
 		if _, err := io.Copy(w, resp.Body); err != nil {
@@ -358,42 +360,22 @@ func streamResponse(w http.ResponseWriter, r *http.Request, resp *http.Response)
 	}
 }
 
-// newUpstreamRequest builds an upstream request forwarding cache-safe headers, plus auth/range/conditional headers when direct is true.
-func newUpstreamRequest(ctx context.Context, method, target string, src http.Header, direct bool) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, method, target, nil)
-	if err != nil {
-		return nil, err
+func closeLogged(ctx context.Context, c io.Closer) {
+	if err := c.Close(); err != nil {
+		klog.FromContext(ctx).Error(err, "closing body")
 	}
-	names := []string{"Accept", "User-Agent"}
-	if direct {
-		names = append(names, "Authorization", "Cookie", "Range", "If-None-Match", "If-Modified-Since", "If-Range")
-	}
-	for _, name := range names {
-		for _, v := range src.Values(name) {
-			if v != "" {
-				req.Header.Add(name, v)
-			}
-		}
-	}
-	return req, nil
 }
 
-// computeExpiry parses Vary, Cache-Control, and Age headers to determine expiry time, immutability, and cacheability.
-func (h *Handler) computeExpiry(hdr http.Header) (time.Time, bool, bool) {
-	for _, v := range hdr.Values("Vary") {
-		if strings.Contains(v, "*") {
-			return time.Time{}, false, false
-		}
-	}
+// computeExpiry parses Cache-Control and Age headers to determine expiry time and immutability.
+// Callers must verify RFC 9111 cacheability with pullthrough.Cacheable first.
+func (h *Handler) computeExpiry(hdr http.Header) (time.Time, bool) {
 	var noCache, immutable, hasTTL, hasSMax bool
 	ttl := h.cfg.DefaultTTL
 	for _, v := range hdr.Values("Cache-Control") {
-		for _, part := range strings.Split(v, ",") {
+		for part := range strings.SplitSeq(v, ",") {
 			name, val, hasVal := strings.Cut(strings.TrimSpace(part), "=")
 			val = strings.Trim(strings.TrimSpace(val), `"`)
 			switch strings.ToLower(strings.TrimSpace(name)) {
-			case "no-store", "private":
-				return time.Time{}, false, false
 			case "no-cache":
 				noCache = true
 			case "immutable":
@@ -410,7 +392,7 @@ func (h *Handler) computeExpiry(hdr http.Header) (time.Time, bool, bool) {
 		}
 	}
 	if noCache {
-		return h.now(), false, true
+		return h.now(), false
 	}
 	if hasTTL {
 		if age, ok := parseTTLSeconds(strings.TrimSpace(hdr.Get("Age"))); ok && age > 0 {
@@ -418,7 +400,7 @@ func (h *Handler) computeExpiry(hdr http.Header) (time.Time, bool, bool) {
 		}
 		immutable = immutable && ttl > 0
 	}
-	return h.now().Add(ttl), immutable, true
+	return h.now().Add(ttl), immutable
 }
 
 func parseTTLSeconds(s string) (time.Duration, bool) {
@@ -429,18 +411,23 @@ func parseTTLSeconds(s string) (time.Duration, bool) {
 	return time.Duration(min(secs, maxTTLSeconds)) * time.Second, true
 }
 
+// mergeMeta updates base with safe representation and validator headers from hdr.
 func mergeMeta(base entryMeta, hdr http.Header, expiresAt time.Time, immutable bool) entryMeta {
-	if v := hdr.Get("Content-Type"); v != "" {
-		base.ContentType = v
+	merged := base.Headers.Clone()
+	if merged == nil {
+		merged = make(http.Header)
 	}
-	if v := hdr.Get("ETag"); v != "" {
-		base.ETag = v
+	// Persist only safe representation/validator headers in the shared cache.
+	for _, k := range []string{"Content-Type", "ETag", "Last-Modified"} {
+		if v := hdr.Get(k); v != "" {
+			merged.Set(k, v)
+		}
 	}
-	if v := hdr.Get("Last-Modified"); v != "" {
-		base.LastModified = v
+	return entryMeta{
+		Meta:      pullthrough.Meta{Headers: merged},
+		ExpiresAt: expiresAt,
+		Immutable: immutable,
 	}
-	base.ExpiresAt, base.Immutable = expiresAt, immutable
-	return base
 }
 
 // targetURL builds the canonical upstream URL and cache key, normalizing host case and stripping default ports.
@@ -458,6 +445,7 @@ func targetURL(scheme, rawHost, escapedPath, rawQuery string) string {
 	return scheme + "://" + h + escapedPath
 }
 
+// bodyLimiter wraps an upstream body reader to enforce MaxObjectBytes during Store.Write.
 type bodyLimiter struct {
 	r     io.Reader
 	limit int64
@@ -471,13 +459,7 @@ func (l *bodyLimiter) Read(p []byte) (int, error) {
 	n, err := l.r.Read(p)
 	l.read += int64(n)
 	if l.limit > 0 && l.read > l.limit {
-		return n, errObjectTooLarge
+		return n, diskcache.ErrTooLarge
 	}
 	return n, err
-}
-
-func setIfNonEmpty(hdr http.Header, k, v string) {
-	if v != "" {
-		hdr.Set(k, v)
-	}
 }

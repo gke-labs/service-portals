@@ -58,12 +58,12 @@ func newTestEnv(t *testing.T, routes map[string]string, customize func(*Config, 
 	if customize != nil {
 		customize(&cfg, &cacheCfg)
 	}
-	if cfg.Cache == nil {
+	if cfg.Store == nil {
 		c, err := diskcache.New(cacheCfg)
 		if err != nil {
 			t.Fatalf("diskcache.New: %v", err)
 		}
-		cfg.Cache = c
+		cfg.Store = pullthrough.DiskStore(c)
 	}
 
 	h, err := NewHandler(cfg)
@@ -136,6 +136,7 @@ func TestConfigValidationAndDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("diskcache.New: %v", err)
 	}
+	store := pullthrough.DiskStore(cache)
 	allow, err := pullthrough.ParseAllowlist([]string{"origin.example.com"})
 	if err != nil {
 		t.Fatalf("ParseAllowlist: %v", err)
@@ -145,7 +146,7 @@ func TestConfigValidationAndDefaults(t *testing.T) {
 		name   string
 		mutate func(*Config)
 	}{
-		{"nil cache", func(c *Config) { c.Cache = nil }},
+		{"nil store", func(c *Config) { c.Store = nil }},
 		{"nil allowlist", func(c *Config) { c.AllowedHosts = nil }},
 		{"bad scheme", func(c *Config) { c.UpstreamScheme = "ftp" }},
 		{"empty scheme", func(c *Config) { c.UpstreamScheme = "" }},
@@ -156,7 +157,7 @@ func TestConfigValidationAndDefaults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var c Config
 			c.InitDefaults()
-			c.Cache = cache
+			c.Store = store
 			c.AllowedHosts = allow
 			tc.mutate(&c)
 			if _, err := NewHandler(c); err == nil {
@@ -342,6 +343,10 @@ func TestCacheControlAndNon200NotCached(t *testing.T) {
 		case "/smaxage":
 			w.Header().Set("Cache-Control", "max-age=5, s-maxage=30")
 			_, _ = fmt.Fprintf(w, "smax-%d", n)
+		case "/aged":
+			w.Header().Set("Cache-Control", "max-age=20")
+			w.Header().Set("Age", "15")
+			_, _ = fmt.Fprintf(w, "aged-%d", n)
 		}
 	}))
 	defer up.Close()
@@ -405,6 +410,20 @@ func TestCacheControlAndNon200NotCached(t *testing.T) {
 	_, _, b3 := doProxyReq(t, env.proxy.URL, http.MethodGet, "origin.example.com", "/smaxage", nil)
 	if b3 == b1 || hits.Load()-before != 2 {
 		t.Fatalf("s-maxage after TTL = (%q -> %q, hits=%d), want refetch", b1, b3, hits.Load()-before)
+	}
+
+	// Age subtracts from max-age (20s - 15s = 5s remaining).
+	before = hits.Load()
+	_, _, b1 = doProxyReq(t, env.proxy.URL, http.MethodGet, "origin.example.com", "/aged", nil)
+	*env.now = env.now.Add(4 * time.Second)
+	_, _, b2 = doProxyReq(t, env.proxy.URL, http.MethodGet, "origin.example.com", "/aged", nil)
+	if b1 != b2 || hits.Load()-before != 1 {
+		t.Fatalf("aged within remaining TTL = (%q, %q, hits=%d), want cached", b1, b2, hits.Load()-before)
+	}
+	*env.now = env.now.Add(2 * time.Second)
+	_, _, b3 = doProxyReq(t, env.proxy.URL, http.MethodGet, "origin.example.com", "/aged", nil)
+	if b3 == b1 || hits.Load()-before != 2 {
+		t.Fatalf("aged after remaining TTL = (%q -> %q, hits=%d), want refetch", b1, b3, hits.Load()-before)
 	}
 }
 
