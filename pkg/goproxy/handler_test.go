@@ -15,6 +15,7 @@
 package goproxy
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,7 +29,10 @@ import (
 	"time"
 
 	"github.com/gke-labs/service-portals/pkg/diskcache"
+	"github.com/gke-labs/service-portals/pkg/pullthrough"
 )
+
+const framedOverhead = 6 // 4-byte length prefix + "{}" JSON metadata
 
 func newTestProxyWithConfig(t *testing.T, upstream http.Handler, customize func(*Config)) (*Handler, string, *httptest.Server, *time.Time) {
 	t.Helper()
@@ -482,6 +486,7 @@ func TestLRUEviction(t *testing.T) {
 		return hits[p]
 	}
 
+	const entryBytes = 10 + framedOverhead
 	_, cacheDir, srv, _ := newTestProxyWithConfig(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hitsMu.Lock()
 		hits[r.URL.Path]++
@@ -490,7 +495,7 @@ func TestLRUEviction(t *testing.T) {
 			t.Errorf("upstream write: %v", err)
 		}
 	}), func(cfg *Config) {
-		cfg.MaxCacheBytes = 20
+		cfg.MaxCacheBytes = 2 * entryBytes
 	})
 
 	pathA := "/example.com/a/@v/v1.0.0.zip"
@@ -498,7 +503,7 @@ func TestLRUEviction(t *testing.T) {
 	pathC := "/example.com/c/@v/v1.0.0.zip"
 	pathD := "/example.com/d/@v/v1.0.0.zip"
 
-	// Populate a (10B) and b (10B); total = 20B (within cap).
+	// Populate a and b; total = 2*entryBytes (within cap).
 	for _, p := range []string{pathA, pathB} {
 		code, _, body := doReq(t, http.MethodGet, srv.URL+p)
 		if code != http.StatusOK || body != payloads[p] {
@@ -512,13 +517,13 @@ func TestLRUEviction(t *testing.T) {
 		t.Fatalf("cached GET %s = (%d, %q, hits=%d), want cached hit", pathA, code, body, hitCount(pathA))
 	}
 
-	// Fetch c (10B): total would be 30B > 20B, so colder entry b must be evicted while a survives.
+	// Fetch c: total would exceed cap, so colder entry b must be evicted while a survives.
 	code, _, body = doReq(t, http.MethodGet, srv.URL+pathC)
 	if code != http.StatusOK || body != payloads[pathC] {
 		t.Fatalf("GET %s = (%d, %q), want (200, %q)", pathC, code, body, payloads[pathC])
 	}
-	if got := cacheDirBytes(t, cacheDir); got > 20 {
-		t.Fatalf("cacheDirBytes = %d, want <= 20", got)
+	if got := cacheDirBytes(t, cacheDir); got > 2*entryBytes {
+		t.Fatalf("cacheDirBytes = %d, want <= %d", got, 2*entryBytes)
 	}
 
 	// a and c must still be cached (no new upstream hit).
@@ -529,13 +534,13 @@ func TestLRUEviction(t *testing.T) {
 		}
 	}
 
-	// Fetch d (10B): a was read before c, so a is now colder and evicted; c and d remain.
+	// Fetch d: a was read before c, so a is now colder and evicted; c and d remain.
 	code, _, body = doReq(t, http.MethodGet, srv.URL+pathD)
 	if code != http.StatusOK || body != payloads[pathD] {
 		t.Fatalf("GET %s = (%d, %q), want (200, %q)", pathD, code, body, payloads[pathD])
 	}
-	if got := cacheDirBytes(t, cacheDir); got > 20 {
-		t.Fatalf("cacheDirBytes = %d, want <= 20", got)
+	if got := cacheDirBytes(t, cacheDir); got > 2*entryBytes {
+		t.Fatalf("cacheDirBytes = %d, want <= %d", got, 2*entryBytes)
 	}
 
 	// b was evicted earlier so requesting it must hit upstream again.
@@ -582,7 +587,7 @@ func TestCacheHitDoesNotExtendMutableTTL(t *testing.T) {
 		if code != http.StatusOK || body != tc.want1 {
 			t.Fatalf("initial GET %s = (%d, %q), want (200, %q)", tc.path, code, body, tc.want1)
 		}
-		infoBefore, err := h.cache.Stat(tc.path)
+		entryBefore, err := h.store.Stat(t.Context(), tc.path, nil)
 		if err != nil {
 			t.Fatalf("Stat(%s): %v", tc.path, err)
 		}
@@ -596,12 +601,12 @@ func TestCacheHitDoesNotExtendMutableTTL(t *testing.T) {
 				t.Fatalf("cached GET %s = (%d, %q), want (200, %q)", tc.path, code, body, tc.want1)
 			}
 		}
-		infoAfter, err := h.cache.Stat(tc.path)
+		entryAfter, err := h.store.Stat(t.Context(), tc.path, nil)
 		if err != nil {
 			t.Fatalf("Stat after hits(%s): %v", tc.path, err)
 		}
-		if !infoAfter.ModTime().Equal(infoBefore.ModTime()) {
-			t.Fatalf("ModTime changed on cache hit: before=%v after=%v", infoBefore.ModTime(), infoAfter.ModTime())
+		if !entryAfter.ModTime.Equal(entryBefore.ModTime) {
+			t.Fatalf("ModTime changed on cache hit: before=%v after=%v", entryBefore.ModTime, entryAfter.ModTime)
 		}
 		if got := hits.Load() - before; got != 1 {
 			t.Fatalf("hits before expiry for %s = %d, want 1", tc.path, got)
@@ -620,6 +625,7 @@ func TestCacheHitDoesNotExtendMutableTTL(t *testing.T) {
 }
 
 func TestStartupScanAndTempCleanup(t *testing.T) {
+	const entryBytes = 10 + framedOverhead
 	t.Run("accounts for pre-existing files and removes stale temp files", func(t *testing.T) {
 		cacheDir := t.TempDir()
 		pathOld := "/example.com/old/@v/v1.0.0.zip"
@@ -630,11 +636,12 @@ func TestStartupScanAndTempCleanup(t *testing.T) {
 		if err != nil {
 			t.Fatalf("diskcache.New: %v", err)
 		}
+		seedStore := pullthrough.DiskStore(seed)
 		baseTime := time.Now().Add(-time.Hour).Truncate(time.Second)
-		if err := seed.Write(pathOld, strings.NewReader("0123456789"), 10, baseTime); err != nil {
+		if err := seedStore.Write(t.Context(), pathOld, pullthrough.Meta{}, strings.NewReader("0123456789"), 10, baseTime); err != nil {
 			t.Fatalf("seed old: %v", err)
 		}
-		if err := seed.Write(pathNew, strings.NewReader("abcdefghij"), 10, baseTime.Add(time.Minute)); err != nil {
+		if err := seedStore.Write(t.Context(), pathNew, pullthrough.Meta{}, strings.NewReader("abcdefghij"), 10, baseTime.Add(time.Minute)); err != nil {
 			t.Fatalf("seed new: %v", err)
 		}
 		tmpFile := filepath.Join(cacheDir, ".tmp-crashed-12345")
@@ -650,7 +657,7 @@ func TestStartupScanAndTempCleanup(t *testing.T) {
 			}
 		}), func(cfg *Config) {
 			cfg.CacheDir = cacheDir
-			cfg.MaxCacheBytes = 20
+			cfg.MaxCacheBytes = 2 * entryBytes
 		})
 
 		// Stale .tmp-* file must be deleted on startup.
@@ -658,19 +665,19 @@ func TestStartupScanAndTempCleanup(t *testing.T) {
 			t.Fatalf("stale temp file still exists: err=%v", err)
 		}
 
-		// Writing a 10B fresh entry pushes total to 30B > 20B, evicting older pre-existing file.
+		// Writing a fresh entry pushes total past cap, evicting older pre-existing file.
 		code, _, body := doReq(t, http.MethodGet, srv.URL+pathFresh)
 		if code != http.StatusOK || body != "ZZZZZZZZZZ" {
 			t.Fatalf("GET %s = (%d, %q), want (200, ZZZZZZZZZZ)", pathFresh, code, body)
 		}
-		if _, err := h.cache.Stat(pathOld); !os.IsNotExist(err) {
+		if _, err := h.store.Stat(t.Context(), pathOld, nil); !os.IsNotExist(err) {
 			t.Fatalf("expected oldest pre-existing file to be evicted, stat err=%v", err)
 		}
-		if _, err := h.cache.Stat(pathNew); err != nil {
+		if _, err := h.store.Stat(t.Context(), pathNew, nil); err != nil {
 			t.Fatalf("expected newer pre-existing file to survive, stat err=%v", err)
 		}
-		if got := cacheDirBytes(t, cacheDir); got != 20 {
-			t.Fatalf("cacheDirBytes = %d, want 20", got)
+		if got := cacheDirBytes(t, cacheDir); got != 2*entryBytes {
+			t.Fatalf("cacheDirBytes = %d, want %d", got, 2*entryBytes)
 		}
 
 		// Newer pre-existing file must still be served from cache without upstream hit.
@@ -689,11 +696,12 @@ func TestStartupScanAndTempCleanup(t *testing.T) {
 		if err != nil {
 			t.Fatalf("diskcache.New: %v", err)
 		}
+		seedStore := pullthrough.DiskStore(seed)
 		baseTime := time.Now().Add(-time.Hour).Truncate(time.Second)
-		if err := seed.Write(pathOld, strings.NewReader("0123456789"), 10, baseTime); err != nil {
+		if err := seedStore.Write(t.Context(), pathOld, pullthrough.Meta{}, strings.NewReader("0123456789"), 10, baseTime); err != nil {
 			t.Fatalf("seed old: %v", err)
 		}
-		if err := seed.Write(pathNew, strings.NewReader("abcdefghij"), 10, baseTime.Add(time.Minute)); err != nil {
+		if err := seedStore.Write(t.Context(), pathNew, pullthrough.Meta{}, strings.NewReader("abcdefghij"), 10, baseTime.Add(time.Minute)); err != nil {
 			t.Fatalf("seed new: %v", err)
 		}
 
@@ -701,16 +709,16 @@ func TestStartupScanAndTempCleanup(t *testing.T) {
 			http.NotFound(w, r)
 		}), func(cfg *Config) {
 			cfg.CacheDir = cacheDir
-			cfg.MaxCacheBytes = 10
+			cfg.MaxCacheBytes = entryBytes
 		})
-		if _, err := h.cache.Stat(pathOld); !os.IsNotExist(err) {
+		if _, err := h.store.Stat(t.Context(), pathOld, nil); !os.IsNotExist(err) {
 			t.Fatalf("expected old pre-existing file evicted on startup, err=%v", err)
 		}
-		if _, err := h.cache.Stat(pathNew); err != nil {
+		if _, err := h.store.Stat(t.Context(), pathNew, nil); err != nil {
 			t.Fatalf("expected newer pre-existing file kept on startup, err=%v", err)
 		}
-		if got := cacheDirBytes(t, cacheDir); got != 10 {
-			t.Fatalf("cacheDirBytes = %d, want 10", got)
+		if got := cacheDirBytes(t, cacheDir); got != entryBytes {
+			t.Fatalf("cacheDirBytes = %d, want %d", got, entryBytes)
 		}
 	})
 }
@@ -768,8 +776,8 @@ func TestMaxCacheBytesConfig(t *testing.T) {
 				t.Fatalf("GET %s = %d, want 200", p, code)
 			}
 		}
-		if got := cacheDirBytes(t, cacheDir); got != 3*64 {
-			t.Fatalf("cacheDirBytes = %d, want %d", got, 3*64)
+		if got := cacheDirBytes(t, cacheDir); got != 3*(64+framedOverhead) {
+			t.Fatalf("cacheDirBytes = %d, want %d", got, 3*(64+framedOverhead))
 		}
 		// All three must remain cached.
 		before := hits.Load()
@@ -834,7 +842,7 @@ func TestOversizedArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
-	if len(entries) != 1 || cacheDirBytes(t, cacheDir) != int64(len(smallBody)) {
+	if len(entries) != 1 || cacheDirBytes(t, cacheDir) != int64(len(smallBody))+framedOverhead {
 		t.Fatalf("unexpected cache state after oversized fetch: entries=%d bytes=%d", len(entries), cacheDirBytes(t, cacheDir))
 	}
 	// Small entry must still be served from cache.
@@ -876,5 +884,67 @@ func TestConcurrentReadsAndEvictions(t *testing.T) {
 	}
 	if got := cacheDirBytes(t, cacheDir); got > 128 {
 		t.Fatalf("cacheDirBytes = %d, want <= 128", got)
+	}
+}
+
+type spyStore struct {
+	pullthrough.Store
+	opens  atomic.Int32
+	stats  atomic.Int32
+	writes atomic.Int32
+}
+
+func (s *spyStore) Open(ctx context.Context, key string, metaOut any) (*pullthrough.Entry, error) {
+	s.opens.Add(1)
+	return s.Store.Open(ctx, key, metaOut)
+}
+
+func (s *spyStore) Stat(ctx context.Context, key string, metaOut any) (pullthrough.Entry, error) {
+	s.stats.Add(1)
+	return s.Store.Stat(ctx, key, metaOut)
+}
+
+func (s *spyStore) Write(ctx context.Context, key string, meta any, body io.Reader, expectedBodySize int64, modTime time.Time) error {
+	s.writes.Add(1)
+	return s.Store.Write(ctx, key, meta, body, expectedBodySize, modTime)
+}
+
+func TestInjectedStore(t *testing.T) {
+	dc, err := diskcache.New(diskcache.Config{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("diskcache.New: %v", err)
+	}
+	store := &spyStore{Store: pullthrough.DiskStore(dc)}
+
+	var hits atomic.Int32
+	const payload = `{"Version":"v1.0.0"}`
+	_, _, srv, _ := newTestProxyWithConfig(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if _, err := io.WriteString(w, payload); err != nil {
+			t.Errorf("upstream write: %v", err)
+		}
+	}), func(cfg *Config) {
+		cfg.CacheDir = ""
+		cfg.Store = store
+	})
+
+	path := "/example.com/injected/@v/v1.0.0.info"
+	code, hdr, body := doReq(t, http.MethodGet, srv.URL+path)
+	if code != http.StatusOK || body != payload || hdr.Get("Content-Type") != "application/json" {
+		t.Fatalf("GET = (%d, %q, ct=%q), want (200, %q, application/json)", code, body, hdr.Get("Content-Type"), payload)
+	}
+	if store.writes.Load() != 1 || hits.Load() != 1 {
+		t.Fatalf("writes=%d hits=%d, want 1 and 1", store.writes.Load(), hits.Load())
+	}
+
+	// HEAD on a cached entry should serve via Stat without calling Open or upstream.
+	opensBefore := store.opens.Load()
+	statsBefore := store.stats.Load()
+	code, hdr, body = doReq(t, http.MethodHead, srv.URL+path)
+	if code != http.StatusOK || body != "" || hdr.Get("Content-Type") != "application/json" || hdr.Get("Content-Length") != fmt.Sprintf("%d", len(payload)) {
+		t.Fatalf("HEAD = (%d, %q, ct=%q, cl=%q), want (200, empty, application/json, %d)", code, body, hdr.Get("Content-Type"), hdr.Get("Content-Length"), len(payload))
+	}
+	if store.opens.Load() != opensBefore || store.stats.Load() <= statsBefore || hits.Load() != 1 {
+		t.Fatalf("HEAD used opens=%d (before=%d) stats=%d (before=%d) hits=%d", store.opens.Load(), opensBefore, store.stats.Load(), statsBefore, hits.Load())
 	}
 }

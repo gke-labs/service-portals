@@ -25,10 +25,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gke-labs/service-portals/pkg/diskcache"
+	"github.com/gke-labs/service-portals/pkg/pullthrough"
 )
 
 const (
@@ -42,6 +42,9 @@ type Config struct {
 	CacheDir      string
 	MutableTTL    time.Duration
 	MaxCacheBytes int64
+	// Store overrides the cache backend. When nil, a local disk store is created
+	// from CacheDir and MaxCacheBytes.
+	Store pullthrough.Store
 }
 
 // InitDefaults sets default configuration values.
@@ -53,26 +56,21 @@ func (c *Config) InitDefaults() {
 	c.MaxCacheBytes = cacheCfg.MaxBytes
 }
 
-type flight struct {
-	done        chan struct{}
+type fetchResult struct {
 	status      int
 	contentType string
 	body        []byte
-	err         error
 }
 
 // Handler is an HTTP pull-through cache for a Go module proxy.
 type Handler struct {
-	upstream     string
-	cache        *diskcache.Cache
-	mutableTTL   time.Duration
-	client       *http.Client
-	now          func() time.Time
-	retryDelay   time.Duration
-	fetchTimeout time.Duration
-
-	mu       sync.Mutex
-	inflight map[string]*flight
+	upstream   string
+	store      pullthrough.Store
+	mutableTTL time.Duration
+	client     *http.Client
+	now        func() time.Time
+	retryDelay time.Duration
+	flights    pullthrough.Singleflight[fetchResult]
 }
 
 // NewHandler creates a new Go module proxy cache handler.
@@ -82,22 +80,24 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("invalid upstream URL %q", cfg.UpstreamURL)
 	}
-	cache, err := diskcache.New(diskcache.Config{
-		Dir:      cfg.CacheDir,
-		MaxBytes: cfg.MaxCacheBytes,
-	})
-	if err != nil {
-		return nil, err
+	store := cfg.Store
+	if store == nil {
+		dc, err := diskcache.New(diskcache.Config{
+			Dir:      cfg.CacheDir,
+			MaxBytes: cfg.MaxCacheBytes,
+		})
+		if err != nil {
+			return nil, err
+		}
+		store = pullthrough.DiskStore(dc)
 	}
 	return &Handler{
-		upstream:     strings.TrimRight(u.String(), "/"),
-		cache:        cache,
-		mutableTTL:   cfg.MutableTTL,
-		client:       &http.Client{},
-		now:          time.Now,
-		retryDelay:   200 * time.Millisecond,
-		fetchTimeout: 5 * time.Minute,
-		inflight:     make(map[string]*flight),
+		upstream:   strings.TrimRight(u.String(), "/"),
+		store:      store,
+		mutableTTL: cfg.MutableTTL,
+		client:     &http.Client{},
+		now:        time.Now,
+		retryDelay: 200 * time.Millisecond,
 	}, nil
 }
 
@@ -124,8 +124,8 @@ func classifyPath(p string) (cacheable, mutable bool, contentType string) {
 	return false, false, ""
 }
 
-func (h *Handler) isFresh(info os.FileInfo, mutable bool) bool {
-	return !mutable || (h.mutableTTL > 0 && h.now().Sub(info.ModTime()) < h.mutableTTL)
+func (h *Handler) isFresh(modTime time.Time, mutable bool) bool {
+	return !mutable || (h.mutableTTL > 0 && h.now().Sub(modTime) < h.mutableTTL)
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -142,71 +142,60 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.serveCached(w, r, path, mutable, contentType, false) {
 		return
 	}
-	f, err := h.doFlight(r.Context(), path, mutable)
+	res, err := h.flights.Do(r.Context(), path, func(fetchCtx context.Context) (fetchResult, error) {
+		return h.fetchAndCache(fetchCtx, path, mutable)
+	})
 	if err != nil {
 		if errors.Is(err, diskcache.ErrTooLarge) {
 			h.proxyDirect(w, r, idempotent)
 			return
 		}
-		if !errors.Is(err, context.Canceled) {
+		if r.Context().Err() == nil {
 			http.Error(w, "upstream fetch failed", http.StatusBadGateway)
 		}
 		return
 	}
-	if f.status == http.StatusOK {
+	if res.status == http.StatusOK {
 		if !h.serveCached(w, r, path, mutable, contentType, true) {
 			h.proxyDirect(w, r, idempotent)
 		}
 		return
 	}
-	if f.contentType != "" {
-		w.Header().Set("Content-Type", f.contentType)
+	if res.contentType != "" {
+		w.Header().Set("Content-Type", res.contentType)
 	}
-	w.WriteHeader(f.status)
+	w.WriteHeader(res.status)
 	if r.Method != http.MethodHead {
-		_, err := w.Write(f.body)
+		_, err := w.Write(res.body)
 		logErr("writing response", err)
 	}
 }
 
 func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key string, mutable bool, contentType string, ignoreTTL bool) bool {
-	f, info, err := h.cache.Open(key)
+	var entry pullthrough.Entry
+	var err error
+	if r.Method == http.MethodHead {
+		entry, err = h.store.Stat(r.Context(), key, nil)
+	} else if e, openErr := h.store.Open(r.Context(), key, nil); openErr == nil {
+		if e.Body != nil {
+			defer func() { logErr("closing cache file", e.Body.Close()) }()
+		}
+		entry = *e
+	} else {
+		err = openErr
+	}
 	if err != nil {
+		if r.Context().Err() == nil {
+			logErr("reading cache entry", err)
+		}
 		return false
 	}
-	defer func() { logErr("closing cache file", f.Close()) }()
-	if !ignoreTTL && !h.isFresh(info, mutable) {
+	if !ignoreTTL && !h.isFresh(entry.ModTime, mutable) {
 		return false
 	}
-	w.Header().Set("Content-Type", contentType)
-	http.ServeContent(w, r, "", info.ModTime(), f)
+	// Go module proxy Content-Type is inferred from the path rather than persisted in framed metadata.
+	pullthrough.ServeEntry(w, r, pullthrough.Meta{Headers: http.Header{"Content-Type": {contentType}}}, entry)
 	return true
-}
-
-func (h *Handler) doFlight(ctx context.Context, path string, mutable bool) (*flight, error) {
-	h.mu.Lock()
-	f, ok := h.inflight[path]
-	if !ok {
-		f = &flight{done: make(chan struct{})}
-		h.inflight[path] = f
-		go func() {
-			// Detach from leader cancellation so one client disconnect does not abort shared fetches.
-			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.fetchTimeout)
-			defer cancel()
-			f.status, f.contentType, f.body, f.err = h.fetchAndCache(fetchCtx, path, mutable)
-			h.mu.Lock()
-			delete(h.inflight, path)
-			h.mu.Unlock()
-			close(f.done)
-		}()
-	}
-	h.mu.Unlock()
-	select {
-	case <-f.done:
-		return f, f.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 }
 
 func (h *Handler) send(ctx context.Context, method, target string, body io.Reader, attempt int) (*http.Response, error) {
@@ -226,9 +215,9 @@ func (h *Handler) send(ctx context.Context, method, target string, body io.Reade
 	return h.client.Do(req)
 }
 
-func (h *Handler) fetchAndCache(ctx context.Context, path string, mutable bool) (int, string, []byte, error) {
-	if info, err := h.cache.Stat(path); err == nil && h.isFresh(info, mutable) {
-		return http.StatusOK, "", nil, nil
+func (h *Handler) fetchAndCache(ctx context.Context, path string, mutable bool) (fetchResult, error) {
+	if entry, err := h.store.Stat(ctx, path, nil); err == nil && h.isFresh(entry.ModTime, mutable) {
+		return fetchResult{status: http.StatusOK}, nil
 	}
 	var lastErr error
 	for attempt := range maxAttempts {
@@ -236,7 +225,7 @@ func (h *Handler) fetchAndCache(ctx context.Context, path string, mutable bool) 
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
-				return 0, "", nil, err
+				return fetchResult{}, err
 			}
 			continue
 		}
@@ -249,24 +238,24 @@ func (h *Handler) fetchAndCache(ctx context.Context, path string, mutable bool) 
 			body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 			logErr("closing upstream body", resp.Body.Close())
 			if err != nil {
-				return 0, "", nil, err
+				return fetchResult{}, err
 			}
-			return resp.StatusCode, resp.Header.Get("Content-Type"), body, nil
+			return fetchResult{status: resp.StatusCode, contentType: resp.Header.Get("Content-Type"), body: body}, nil
 		}
-		err = h.cache.Write(path, resp.Body, resp.ContentLength, h.now())
+		err = h.store.Write(ctx, path, pullthrough.Meta{}, resp.Body, resp.ContentLength, h.now())
 		logErr("closing upstream body", resp.Body.Close())
 		if err == nil {
-			return http.StatusOK, "", nil, nil
+			return fetchResult{status: http.StatusOK}, nil
 		}
 		if errors.Is(err, diskcache.ErrTooLarge) {
-			return 0, "", nil, diskcache.ErrTooLarge
+			return fetchResult{}, diskcache.ErrTooLarge
 		}
 		lastErr = err
 		if ctx.Err() != nil {
-			return 0, "", nil, err
+			return fetchResult{}, err
 		}
 	}
-	return 0, "", nil, lastErr
+	return fetchResult{}, lastErr
 }
 
 func (h *Handler) proxyDirect(w http.ResponseWriter, r *http.Request, idempotent bool) {
@@ -306,7 +295,7 @@ func (h *Handler) proxyDirect(w http.ResponseWriter, r *http.Request, idempotent
 }
 
 func logErr(desc string, err error) {
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("goproxy: %s: %v", desc, err)
 	}
 }
