@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package ocicache implements a read-only OCI Distribution Spec pull-through
+// cache handler on top of pkg/pullthrough.
 package ocicache
 
 import (
@@ -19,18 +21,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gke-labs/service-portals/pkg/diskcache"
 	"github.com/gke-labs/service-portals/pkg/pullthrough"
+	"k8s.io/klog/v2"
 )
 
 const (
@@ -48,11 +48,22 @@ var (
 
 // Config configures the OCI registry pull-through cache handler.
 type Config struct {
-	AllowedHosts   *pullthrough.Allowlist
-	Cache          *diskcache.Cache
-	TagTTL         time.Duration
+	// AllowedHosts is the fail-closed host allowlist enforced by ReadOnlyMiddleware.
+	AllowedHosts *pullthrough.Allowlist
+
+	// Store persists cached blobs and manifests with framed metadata.
+	Store pullthrough.Store
+
+	// TagTTL controls how long mutable tag manifests remain fresh before revalidation.
+	// TagTTL == 0 revalidates tag manifests on every request while keeping immutable
+	// blobs and digest manifests cached indefinitely.
+	TagTTL time.Duration
+
+	// UpstreamScheme is the scheme ("http" or "https") used for upstream registry fetches.
 	UpstreamScheme string
-	Client         pullthrough.ClientConfig
+
+	// Client configures the SSRF-safe HTTP client used for upstream requests.
+	Client pullthrough.ClientConfig
 }
 
 // InitDefaults sets default configuration values.
@@ -71,41 +82,31 @@ const (
 	routeTagManifest
 )
 
-type entryMeta struct {
-	Headers http.Header `json:"headers,omitempty"`
-}
-
-type flight struct {
-	done   chan struct{}
+type fetchResult struct {
 	status int
 	header http.Header
 	body   []byte
-	err    error
 }
 
 // Handler is a read-only OCI Distribution Spec pull-through cache handler.
 type Handler struct {
-	handler        http.Handler
-	cache          *diskcache.Cache
-	tagTTL         time.Duration
-	upstreamScheme string
-	client         *http.Client
-	now            func() time.Time
-	fetchTimeout   time.Duration
-
-	mu       sync.Mutex
-	inflight map[string]*flight
+	cfg     Config
+	handler http.Handler
+	client  *http.Client
+	now     func() time.Time
+	flights pullthrough.Singleflight[fetchResult]
 }
 
 // NewHandler creates a new OCI pull-through cache handler.
 // Callers should call cfg.InitDefaults() before overriding fields.
 func NewHandler(cfg Config) (*Handler, error) {
-	if cfg.Cache == nil {
-		return nil, errors.New("cache is required")
+	if cfg.Store == nil {
+		return nil, errors.New("cache store is required")
 	}
 	if cfg.AllowedHosts == nil {
 		return nil, errors.New("allowed hosts allowlist is required")
 	}
+	cfg.UpstreamScheme = strings.ToLower(cfg.UpstreamScheme)
 	if cfg.UpstreamScheme != "http" && cfg.UpstreamScheme != "https" {
 		return nil, fmt.Errorf("invalid upstream scheme %q", cfg.UpstreamScheme)
 	}
@@ -113,13 +114,10 @@ func NewHandler(cfg Config) (*Handler, error) {
 		return nil, fmt.Errorf("tag TTL must be non-negative, got %v", cfg.TagTTL)
 	}
 	h := &Handler{
-		cache:          cfg.Cache,
-		tagTTL:         cfg.TagTTL,
-		upstreamScheme: cfg.UpstreamScheme,
-		client:         pullthrough.NewClient(cfg.Client),
-		now:            time.Now,
-		fetchTimeout:   defaultFetchTimeout,
-		inflight:       make(map[string]*flight),
+		cfg:     cfg,
+		client:  pullthrough.NewClient(cfg.Client),
+		now:     time.Now,
+		flights: pullthrough.Singleflight[fetchResult]{Timeout: defaultFetchTimeout},
 	}
 	h.handler = cfg.AllowedHosts.ReadOnlyMiddleware(http.HandlerFunc(h.serveAllowed))
 	return h, nil
@@ -130,14 +128,39 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.handler.ServeHTTP(w, r)
 }
 
+// serveAllowed routes an allowlisted GET or HEAD request to cached OCI blob or
+// manifest serving, or directly to upstream via pullthrough.ProxyDirect.
+//
+// Requests are classified directly with classifyPath rather than via
+// http.ServeMux because ServeMux cleans paths containing ".", "..", or "//"
+// and emits synthetic 301 redirects before the handler runs; non-canonical and
+// traversal paths should instead pass straight through to upstream unchanged.
 func (h *Handler) serveAllowed(w http.ResponseWriter, r *http.Request) {
-	host, path := strings.ToLower(r.Host), r.URL.EscapedPath()
-	kind, digest := routePassthrough, ""
-	if r.URL.RawQuery == "" {
-		kind, digest = classifyPath(path)
+	if r.URL.Opaque != "" || !strings.HasPrefix(r.URL.Path, "/") {
+		http.Error(w, "invalid request path", http.StatusBadRequest)
+		return
 	}
+
+	host := strings.ToLower(r.Host)
+	if hostname, port, ok := strings.Cut(host, ":"); ok {
+		defaultHTTPS := h.cfg.UpstreamScheme == "https" && port == "443"
+		defaultHTTP := h.cfg.UpstreamScheme == "http" && port == "80"
+		if defaultHTTPS || defaultHTTP {
+			host = hostname
+		}
+	}
+
+	path := r.URL.EscapedPath()
+	target := h.cfg.UpstreamScheme + "://" + host + path
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+		pullthrough.ProxyDirect(w, r, h.client, target, true)
+		return
+	}
+
+	kind, digest := classifyPath(path)
 	if kind == routePassthrough {
-		h.proxyDirect(w, r, host)
+		pullthrough.ProxyDirect(w, r, h.client, target, true)
 		return
 	}
 
@@ -146,110 +169,115 @@ func (h *Handler) serveAllowed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodHead {
-		h.proxyDirect(w, r, host)
+		// Proxy HEAD misses directly so a HEAD check does not trigger a full GET download.
+		pullthrough.ProxyDirect(w, r, h.client, target, true)
 		return
 	}
 
-	f, err := h.doFlight(r, key, host, path, kind, digest)
-	if err != nil {
-		if errors.Is(err, diskcache.ErrTooLarge) || errors.Is(err, errStreamDirect) {
-			h.proxyDirect(w, r, host)
-			return
-		}
-		if r.Context().Err() == nil {
-			http.Error(w, "upstream fetch failed", http.StatusBadGateway)
-		}
-		return
-	}
-	if f.status == http.StatusOK {
-		if !h.serveCached(w, r, key, kind, true) {
-			h.proxyDirect(w, r, host)
-		}
-		return
-	}
-	copyHeaders(w.Header(), f.header)
-	w.WriteHeader(f.status)
-	_, err = w.Write(f.body)
-	logErr("writing upstream error response", err)
-}
-
-func (h *Handler) isFresh(modTime time.Time, kind routeKind) bool {
-	return kind != routeTagManifest || (h.tagTTL > 0 && h.now().Sub(modTime) < h.tagTTL)
-}
-
-func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key string, kind routeKind, ignoreTTL bool) bool {
-	var meta entryMeta
-	entry, err := h.cache.OpenFramed(key, &meta)
-	if err != nil {
-		logErr("opening cached entry", err)
-		return false
-	}
-	defer func() { logErr("closing cached entry", entry.Close()) }()
-	if !ignoreTTL && !h.isFresh(entry.ModTime, kind) {
-		return false
-	}
-	copyHeaders(w.Header(), meta.Headers)
-	http.ServeContent(w, r, "", entry.ModTime, entry.Body)
-	return true
-}
-
-func (h *Handler) doFlight(r *http.Request, key, host, path string, kind routeKind, digest string) (*flight, error) {
+	// Scope singleflight by Authorization presence so unauthenticated 401
+	// challenges and authenticated 200 pulls do not coalesce into one flight.
 	flightKey := key
 	if r.Header.Get("Authorization") != "" {
 		flightKey += "\x00auth"
 	}
-	reqHeaders := make(http.Header)
+	reqHeaders := make(http.Header, 3)
 	for _, k := range []string{"Authorization", "Accept", "User-Agent"} {
 		if vals := r.Header.Values(k); len(vals) > 0 {
 			reqHeaders[k] = slices.Clone(vals)
 		}
 	}
 
-	h.mu.Lock()
-	f, ok := h.inflight[flightKey]
-	if !ok {
-		f = &flight{done: make(chan struct{})}
-		h.inflight[flightKey] = f
-		go func() {
-			// Detach from leader cancellation so one client disconnect does not abort shared fetches.
-			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), h.fetchTimeout)
-			defer cancel()
-			f.status, f.header, f.body, f.err = h.fetchAndCache(fetchCtx, key, host, path, kind, digest, reqHeaders)
-			h.mu.Lock()
-			delete(h.inflight, flightKey)
-			h.mu.Unlock()
-			close(f.done)
-		}()
+	res, err := h.flights.Do(r.Context(), flightKey, func(fetchCtx context.Context) (fetchResult, error) {
+		return h.fetchAndCache(fetchCtx, key, target, kind, digest, reqHeaders)
+	})
+	if err != nil {
+		if errors.Is(err, diskcache.ErrTooLarge) || errors.Is(err, errStreamDirect) {
+			pullthrough.ProxyDirect(w, r, h.client, target, true)
+			return
+		}
+		if r.Context().Err() == nil {
+			klog.FromContext(r.Context()).Error(err, "upstream fetch failed")
+			http.Error(w, "upstream fetch failed", http.StatusBadGateway)
+		}
+		return
 	}
-	h.mu.Unlock()
-
-	select {
-	case <-f.done:
-		return f, f.err
-	case <-r.Context().Done():
-		return nil, r.Context().Err()
+	if res.status == http.StatusOK {
+		// Fall back to direct proxying if the entry was evicted between Write and Open.
+		if !h.serveCached(w, r, key, kind, true) {
+			pullthrough.ProxyDirect(w, r, h.client, target, true)
+		}
+		return
+	}
+	pullthrough.CopyHeaders(w.Header(), res.header)
+	w.WriteHeader(res.status)
+	if _, err := w.Write(res.body); err != nil {
+		klog.FromContext(r.Context()).Error(err, "writing upstream error response")
 	}
 }
 
-func (h *Handler) fetchAndCache(ctx context.Context, key, host, path string, kind routeKind, digest string, reqHeaders http.Header) (int, http.Header, []byte, error) {
-	var staleEntry *diskcache.FramedEntry
-	var staleMeta entryMeta
-	if entry, err := h.cache.OpenFramed(key, &staleMeta); err != nil {
-		logErr("opening cached entry", err)
-	} else if h.isFresh(entry.ModTime, kind) {
-		logErr("closing fresh cache entry", entry.Close())
-		return http.StatusOK, nil, nil, nil
+func (h *Handler) isFresh(modTime time.Time, kind routeKind) bool {
+	return kind != routeTagManifest || (h.cfg.TagTTL > 0 && h.now().Sub(modTime) < h.cfg.TagTTL)
+}
+
+// serveCached serves key from Store if present and fresh (or when ignoreTTL is
+// true, immediately after a fill/revalidation including when TagTTL == 0).
+// HEAD uses Store.Stat to avoid opening the cached body stream.
+func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key string, kind routeKind, ignoreTTL bool) bool {
+	var meta pullthrough.Meta
+	var entry pullthrough.Entry
+	var err error
+	if r.Method == http.MethodHead {
+		entry, err = h.cfg.Store.Stat(r.Context(), key, &meta)
+	} else if e, openErr := h.cfg.Store.Open(r.Context(), key, &meta); openErr == nil {
+		defer closeLogged(r.Context(), e.Body)
+		entry = *e
 	} else {
-		staleEntry = entry
-		defer func() { logErr("closing stale cache entry", staleEntry.Close()) }()
+		err = openErr
+	}
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && r.Context().Err() == nil {
+			klog.FromContext(r.Context()).Error(err, "opening cached entry")
+		}
+		return false
+	}
+	if !ignoreTTL && !h.isFresh(entry.ModTime, kind) {
+		return false
+	}
+	pullthrough.ServeEntry(w, r, meta, entry)
+	return true
+}
+
+// fetchAndCache populates or revalidates key in Store via an upstream GET.
+func (h *Handler) fetchAndCache(ctx context.Context, key, target string, kind routeKind, digest string, reqHeaders http.Header) (fetchResult, error) {
+	var staleEntry *pullthrough.Entry
+	var staleMeta pullthrough.Meta
+	// Open stale tag manifests to revalidate with If-None-Match and rewrite the
+	// body on 304; immutable routes only need a Stat check.
+	if kind == routeTagManifest {
+		if entry, err := h.cfg.Store.Open(ctx, key, &staleMeta); err != nil {
+			if !errors.Is(err, os.ErrNotExist) && ctx.Err() == nil {
+				klog.FromContext(ctx).Error(err, "opening cached entry")
+			}
+		} else if h.isFresh(entry.ModTime, kind) {
+			closeLogged(ctx, entry.Body)
+			return fetchResult{status: http.StatusOK}, nil
+		} else {
+			staleEntry = entry
+			defer closeLogged(ctx, staleEntry.Body)
+		}
+	} else if _, err := h.cfg.Store.Stat(ctx, key, nil); err == nil {
+		return fetchResult{status: http.StatusOK}, nil
+	} else if !errors.Is(err, os.ErrNotExist) && ctx.Err() == nil {
+		klog.FromContext(ctx).Error(err, "checking cached entry")
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.upstreamScheme+"://"+host+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return 0, nil, nil, err
+		return fetchResult{}, err
 	}
 	req.Header = reqHeaders
-	if kind == routeTagManifest && staleEntry != nil {
+	if staleEntry != nil {
+		// Fall back to quoted Docker-Content-Digest when ETag is absent.
 		if etag := staleMeta.Headers.Get("ETag"); etag != "" {
 			req.Header.Set("If-None-Match", etag)
 		} else if d := staleMeta.Headers.Get("Docker-Content-Digest"); d != "" {
@@ -259,59 +287,33 @@ func (h *Handler) fetchAndCache(ctx context.Context, key, host, path string, kin
 
 	resp, err := h.client.Do(req)
 	if err != nil {
-		return 0, nil, nil, err
+		return fetchResult{}, err
 	}
-	defer func() { logErr("closing upstream body", resp.Body.Close()) }()
+	defer closeLogged(ctx, resp.Body)
 
 	if resp.StatusCode == http.StatusNotModified && staleEntry != nil {
+		// Rewrite the cached body with merged 304 headers to refresh ModTime/TTL and metadata.
 		merged := mergeMeta(staleMeta, resp.Header, kind, digest)
-		return http.StatusOK, nil, nil, h.cache.WriteFramed(key, merged, staleEntry.Body, staleEntry.BodySize, h.now())
+		return fetchResult{status: http.StatusOK}, h.cfg.Store.Write(ctx, key, merged, staleEntry.Body, staleEntry.Size, h.now())
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes+1))
 		if err != nil {
-			return 0, nil, nil, err
+			return fetchResult{}, err
 		}
 		if len(body) > maxErrorBodyBytes {
-			return 0, nil, nil, errStreamDirect
+			// Bound buffered error memory in singleflight; stream larger responses directly.
+			return fetchResult{}, errStreamDirect
 		}
-		return resp.StatusCode, resp.Header.Clone(), body, nil
+		return fetchResult{status: resp.StatusCode, header: resp.Header.Clone(), body: body}, nil
 	}
 
-	meta := mergeMeta(entryMeta{}, resp.Header, kind, digest)
-	return http.StatusOK, nil, nil, h.cache.WriteFramed(key, meta, resp.Body, resp.ContentLength, h.now())
+	meta := mergeMeta(pullthrough.Meta{}, resp.Header, kind, digest)
+	return fetchResult{status: http.StatusOK}, h.cfg.Store.Write(ctx, key, meta, resp.Body, resp.ContentLength, h.now())
 }
 
-func (h *Handler) proxyDirect(w http.ResponseWriter, r *http.Request, host string) {
-	if r.URL.Opaque != "" || !strings.HasPrefix(r.URL.Path, "/") {
-		http.Error(w, "invalid request path", http.StatusBadRequest)
-		return
-	}
-	target := (&url.URL{Scheme: h.upstreamScheme, Host: host, Path: r.URL.Path, RawPath: r.URL.RawPath, RawQuery: r.URL.RawQuery}).String()
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, nil)
-	if err != nil {
-		http.Error(w, "invalid upstream request", http.StatusBadRequest)
-		return
-	}
-	copyHeaders(req.Header, r.Header)
-
-	resp, err := h.client.Do(req)
-	if err != nil {
-		if r.Context().Err() == nil {
-			http.Error(w, "upstream request failed", http.StatusBadGateway)
-		}
-		return
-	}
-	defer func() { logErr("closing upstream body", resp.Body.Close()) }()
-
-	copyHeaders(w.Header(), resp.Header)
-	w.WriteHeader(resp.StatusCode)
-	if r.Method != http.MethodHead {
-		_, err := io.Copy(w, resp.Body)
-		logErr("streaming response", err)
-	}
-}
-
+// classifyPath classifies canonical OCI v2 blob and manifest paths, returning
+// routePassthrough for other or non-canonical paths.
 func classifyPath(p string) (routeKind, string) {
 	rest, ok := strings.CutPrefix(p, "/v2/")
 	if !ok {
@@ -336,13 +338,15 @@ func classifyPath(p string) (routeKind, string) {
 	return routePassthrough, ""
 }
 
+// cacheKey builds a cache key scoped to route kind, host, and path, plus
+// normalized Accept media types for tag manifests.
 func cacheKey(kind routeKind, host, path string, accept []string) string {
 	if kind != routeTagManifest {
 		return fmt.Sprintf("%d\x00%s\x00%s", kind, host, path)
 	}
 	var parts []string
 	for _, v := range accept {
-		for _, item := range strings.Split(v, ",") {
+		for item := range strings.SplitSeq(v, ",") {
 			if s := strings.TrimSpace(item); s != "" {
 				parts = append(parts, strings.ToLower(s))
 			}
@@ -352,13 +356,17 @@ func cacheKey(kind routeKind, host, path string, accept []string) string {
 	return fmt.Sprintf("%d\x00%s\x00%s\x00%s", kind, host, path, strings.Join(slices.Compact(parts), ","))
 }
 
-func mergeMeta(base entryMeta, hdr http.Header, kind routeKind, digest string) entryMeta {
+// mergeMeta merges sanitized upstream headers into base metadata, stripping
+// framing headers (Content-Length, Content-Range, Accept-Ranges) so
+// http.ServeContent computes them from the stored body and backfilling missing
+// blob Content-Type and digest-addressed Docker-Content-Digest.
+func mergeMeta(base pullthrough.Meta, hdr http.Header, kind routeKind, digest string) pullthrough.Meta {
 	merged := base.Headers.Clone()
 	if merged == nil {
 		merged = make(http.Header)
 	}
 	incoming := make(http.Header)
-	copyHeaders(incoming, hdr)
+	pullthrough.CopyHeaders(incoming, hdr)
 	incoming.Del("Content-Length")
 	incoming.Del("Content-Range")
 	incoming.Del("Accept-Ranges")
@@ -371,35 +379,11 @@ func mergeMeta(base entryMeta, hdr http.Header, kind routeKind, digest string) e
 	if merged.Get("Docker-Content-Digest") == "" && digest != "" {
 		merged.Set("Docker-Content-Digest", digest)
 	}
-	return entryMeta{Headers: merged}
+	return pullthrough.Meta{Headers: merged}
 }
 
-func copyHeaders(dst, src http.Header) {
-	connTokens := make(map[string]struct{})
-	for _, v := range src.Values("Connection") {
-		for _, tok := range strings.Split(v, ",") {
-			if s := strings.TrimSpace(tok); s != "" {
-				connTokens[http.CanonicalHeaderKey(s)] = struct{}{}
-			}
-		}
-	}
-	for k, vals := range src {
-		ck := http.CanonicalHeaderKey(k)
-		switch ck {
-		case "Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade":
-			continue
-		}
-		if _, skip := connTokens[ck]; skip {
-			continue
-		}
-		for _, v := range vals {
-			dst.Add(k, v)
-		}
-	}
-}
-
-func logErr(desc string, err error) {
-	if err != nil && !os.IsNotExist(err) {
-		log.Printf("ocicache: %s: %v", desc, err)
+func closeLogged(ctx context.Context, c io.Closer) {
+	if err := c.Close(); err != nil {
+		klog.FromContext(ctx).Error(err, "closing body")
 	}
 }
