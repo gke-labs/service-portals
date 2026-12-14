@@ -15,8 +15,10 @@
 package hfcache
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,17 +33,21 @@ import (
 const (
 	testCommit1 = "0123456789abcdef0123456789abcdef01234567"
 	testCommit2 = "fedcba9876543210fedcba9876543210fedcba98"
+	testCommit3 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func newTestHandler(t *testing.T, rt roundTripFunc, refTTL time.Duration) *Handler {
+func newTestHandler(t *testing.T, rt roundTripFunc, refTTL time.Duration, maxBytes ...int64) *Handler {
 	t.Helper()
 	var dcCfg diskcache.Config
 	dcCfg.InitDefaults()
 	dcCfg.Dir = t.TempDir()
+	if len(maxBytes) > 0 {
+		dcCfg.MaxBytes = maxBytes[0]
+	}
 	dc, _ := diskcache.New(dcCfg)
 	allow, _ := pullthrough.ParseAllowlist([]string{"huggingface.co", "hf.co"})
 	var cfg Config
@@ -74,6 +80,12 @@ func makeResp(code int, cl int64, hdrs map[string]string) *http.Response {
 		h.Set(k, v)
 	}
 	return &http.Response{StatusCode: code, ContentLength: cl, Header: h, Body: http.NoBody}
+}
+
+func makeBodyResp(code int, body string, hdrs map[string]string) *http.Response {
+	resp := makeResp(code, int64(len(body)), hdrs)
+	resp.Body = io.NopCloser(strings.NewReader(body))
+	return resp
 }
 
 func TestResolveRoutingAndGating(t *testing.T) {
@@ -187,12 +199,14 @@ func TestCommitValidationRefTTLAndPassthrough(t *testing.T) {
 
 	h := newTestHandler(t, rt, 2*time.Minute)
 	h.now = func() time.Time { return now }
-	for p := range bypass {
-		before := hits.Load()
-		doReq(h, http.MethodHead, p, nil)
-		doReq(h, http.MethodHead, p, nil)
-		if hits.Load()-before < 2 {
-			t.Errorf("%s should bypass cache", p)
+	for p, want := range bypass {
+		for _, method := range []string{http.MethodHead, http.MethodGet} {
+			before := hits.Load()
+			rec := doReq(h, method, p, nil)
+			doReq(h, method, p, nil)
+			if rec.Code != want.StatusCode || hits.Load()-before < 2 {
+				t.Errorf("%s %s: code=%d want=%d hits=%d", method, p, rec.Code, want.StatusCode, hits.Load()-before)
+			}
 		}
 	}
 
@@ -212,15 +226,14 @@ func TestCommitValidationRefTTLAndPassthrough(t *testing.T) {
 		t.Fatalf("immutable SHA expired: hits=%d commit=%q", hits.Load(), rec.Header().Get("X-Repo-Commit"))
 	}
 
-	// Auth headers and GET pass through directly preserving redirects and Hub headers.
-	if rec := doReq(h, http.MethodHead, mutPath, map[string]string{"Authorization": "Bearer tok"}); rec.Code != http.StatusFound || rec.Header().Get("X-Seen-Auth") != "Bearer tok" {
-		t.Fatalf("auth HEAD: code=%d hdr=%v", rec.Code, rec.Header())
-	}
-	if rec := doReq(h, http.MethodHead, mutPath, map[string]string{"Cookie": "k=v"}); rec.Code != http.StatusFound || rec.Header().Get("X-Seen-Cookie") != "k=v" {
-		t.Fatalf("cookie HEAD: code=%d hdr=%v", rec.Code, rec.Header())
-	}
-	if rec := doReq(h, http.MethodGet, mutPath, nil); rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://cdn.example/signed" {
-		t.Fatalf("GET passthrough: code=%d hdr=%v", rec.Code, rec.Header())
+	// Auth headers on HEAD and GET pass through directly preserving redirects and Hub headers.
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		if rec := doReq(h, method, mutPath, map[string]string{"Authorization": "Bearer tok"}); rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://cdn.example/signed" || rec.Header().Get("X-Seen-Auth") != "Bearer tok" {
+			t.Fatalf("auth %s: code=%d hdr=%v", method, rec.Code, rec.Header())
+		}
+		if rec := doReq(h, method, mutPath, map[string]string{"Cookie": "k=v"}); rec.Code != http.StatusFound || rec.Header().Get("X-Seen-Cookie") != "k=v" {
+			t.Fatalf("cookie %s: code=%d hdr=%v", method, rec.Code, rec.Header())
+		}
 	}
 
 	// RefTTL == 0 revalidates mutable refs, caches SHAs, and coalesces concurrent misses.
@@ -263,4 +276,141 @@ func TestCommitValidationRefTTLAndPassthrough(t *testing.T) {
 			t.Fatalf("singleflight hits = %d, want 1", sfHits.Load())
 		}
 	})
+}
+
+func TestGetBlobCachingRangeAndPassthrough(t *testing.T) {
+	const lfsBody, sharedBody, weakBody = "0123456789abcdef-lfs", `{"shared":true}`, "weak-blob"
+	bigBody := strings.Repeat("X", 4096)
+	var headHits, hubGets, cdnGets atomic.Int32
+	h := newTestHandler(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "cdn-lfs.hf.co" {
+			cdnGets.Add(1)
+			switch r.URL.Path {
+			case "/big":
+				return makeBodyResp(http.StatusOK, bigBody, map[string]string{"Content-Type": "application/octet-stream"}), nil
+			case "/ns":
+				return makeBodyResp(http.StatusOK, "ephemeral", map[string]string{"Cache-Control": "no-store"}), nil
+			}
+			return makeBodyResp(http.StatusOK, lfsBody, map[string]string{
+				"Content-Type": "binary/octet-stream", "ETag": `"cdn-etag"`, "Set-Cookie": "cdn=1", "X-Xet-Hash": "cdn-xet",
+			}), nil
+		}
+		if r.Method == http.MethodHead {
+			headHits.Add(1)
+		} else {
+			hubGets.Add(1)
+		}
+		switch r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:] {
+		case "model.bin":
+			return makeResp(http.StatusFound, 0, map[string]string{
+				"Location": "https://cdn-lfs.hf.co/signed?sig=1", "X-Repo-Commit": testCommit1,
+				"X-Linked-ETag": `"sha256-lfs"`, "X-Linked-Size": strconv.Itoa(len(lfsBody)),
+				"Set-Cookie": "hub=1", "X-Xet-Hash": "deadbeef", "Link": `<https://huggingface.co/xet>; rel="xet-auth"`,
+			}), nil
+		case "a.json":
+			return makeBodyResp(http.StatusOK, sharedBody, map[string]string{"X-Repo-Commit": testCommit1, "ETag": `"shared"`, "Content-Type": "application/json"}), nil
+		case "b.txt":
+			return makeBodyResp(http.StatusOK, sharedBody, map[string]string{"X-Repo-Commit": testCommit1, "ETag": `"shared"`, "Content-Type": "text/plain"}), nil
+		case "weak.bin":
+			return makeBodyResp(http.StatusOK, weakBody, map[string]string{"X-Repo-Commit": testCommit1, "ETag": `W/"weak"`}), nil
+		case "big.bin":
+			return makeResp(http.StatusFound, 0, map[string]string{"Location": "https://cdn-lfs.hf.co/big", "X-Repo-Commit": testCommit1, "X-Linked-ETag": `"big"`, "X-Linked-Size": strconv.Itoa(len(bigBody))}), nil
+		case "ns.txt":
+			return makeResp(http.StatusFound, 0, map[string]string{"Location": "https://cdn-lfs.hf.co/ns", "X-Repo-Commit": testCommit1, "X-Linked-ETag": `"ns"`, "X-Linked-Size": "9"}), nil
+		}
+		return makeResp(http.StatusNotFound, 0, nil), nil
+	}, 5*time.Minute, 1024)
+
+	// LFS redirect caches blob bytes, sanitizes headers, and serves 200 hits and 206 Range without upstream traffic.
+	for range 2 {
+		rec := doReq(h, http.MethodGet, "/org/repo/resolve/main/model.bin", nil)
+		if rec.Code != http.StatusOK || rec.Body.String() != lfsBody || rec.Header().Get("X-Repo-Commit") != testCommit1 ||
+			rec.Header().Get("ETag") != `"sha256-lfs"` || rec.Header().Get("Content-Length") != strconv.Itoa(len(lfsBody)) ||
+			rec.Header().Get("Accept-Ranges") != "bytes" || rec.Header().Get("Content-Type") != "application/octet-stream" {
+			t.Fatalf("LFS GET: code=%d body=%q hdr=%v", rec.Code, rec.Body.String(), rec.Header())
+		}
+		for _, stripped := range []string{"Location", "Set-Cookie", "X-Xet-Hash", "Link"} {
+			if v := rec.Header().Get(stripped); v != "" {
+				t.Fatalf("GET leaked %s=%q", stripped, v)
+			}
+		}
+	}
+	if rec := doReq(h, http.MethodGet, "/org/repo/resolve/main/model.bin", map[string]string{"Range": "bytes=4-9"}); rec.Code != http.StatusPartialContent ||
+		rec.Body.String() != "456789" || rec.Header().Get("Content-Range") != "bytes 4-9/20" || rec.Header().Get("X-Repo-Commit") != testCommit1 {
+		t.Fatalf("Range GET: code=%d body=%q hdr=%v", rec.Code, rec.Body.String(), rec.Header())
+	}
+	if headHits.Load() != 1 || hubGets.Load() != 1 || cdnGets.Load() != 1 {
+		t.Fatalf("LFS hits head=%d hubGet=%d cdnGet=%d, want 1/1/1", headHits.Load(), hubGets.Load(), cdnGets.Load())
+	}
+
+	// Strong ETag deduplicates across paths preserving per-file Content-Type; weak ETag falls back to commit+path.
+	if rec := doReq(h, http.MethodGet, "/org/repo/resolve/main/a.json", nil); rec.Code != http.StatusOK || rec.Body.String() != sharedBody || rec.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("a.json: code=%d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	getsAfterA := hubGets.Load()
+	if rec := doReq(h, http.MethodGet, "/org/repo/resolve/main/b.txt", nil); rec.Code != http.StatusOK || rec.Body.String() != sharedBody || rec.Header().Get("Content-Type") != "text/plain" || hubGets.Load() != getsAfterA {
+		t.Fatalf("b.txt dedup: code=%d ct=%q hits=%d", rec.Code, rec.Header().Get("Content-Type"), hubGets.Load())
+	}
+	doReq(h, http.MethodGet, "/org/repo/resolve/main/weak.bin", nil)
+	getsAfterWeak := hubGets.Load()
+	if rec := doReq(h, http.MethodGet, "/org/repo/resolve/"+testCommit1+"/weak.bin", nil); rec.Code != http.StatusOK || rec.Body.String() != weakBody || hubGets.Load() != getsAfterWeak {
+		t.Fatalf("weak.bin sha: code=%d body=%q hits=%d", rec.Code, rec.Body.String(), hubGets.Load())
+	}
+
+	// Oversized (ErrTooLarge) and non-cacheable (no-store) blobs stream directly in a single upstream GET.
+	hubBefore, cdnBefore := hubGets.Load(), cdnGets.Load()
+	if rec := doReq(h, http.MethodGet, "/org/repo/resolve/main/big.bin", nil); rec.Code != http.StatusOK || rec.Body.String() != bigBody ||
+		hubGets.Load()-hubBefore != 1 || cdnGets.Load()-cdnBefore != 1 {
+		t.Fatalf("oversized GET: code=%d len=%d hub=%d cdn=%d", rec.Code, rec.Body.Len(), hubGets.Load()-hubBefore, cdnGets.Load()-cdnBefore)
+	}
+	for range 2 {
+		if rec := doReq(h, http.MethodGet, "/org/repo/resolve/main/ns.txt", nil); rec.Code != http.StatusOK || rec.Body.String() != "ephemeral" {
+			t.Fatalf("no-store GET: code=%d body=%q", rec.Code, rec.Body.String())
+		}
+	}
+	if hubGets.Load()-hubBefore != 3 || cdnGets.Load()-cdnBefore != 3 {
+		t.Fatalf("after no-store GETs: hub=%d cdn=%d, want 3/3", hubGets.Load()-hubBefore, cdnGets.Load()-cdnBefore)
+	}
+}
+
+func TestGetCommitPinnedAndRevalidation(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	commit, etag, poisoned := testCommit1, `"same-etag"`, false
+	var headHits, getHits atomic.Int32
+	h := newTestHandler(t, func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodHead {
+			headHits.Add(1)
+			return makeResp(http.StatusOK, 7, map[string]string{"X-Repo-Commit": commit, "ETag": etag}), nil
+		}
+		getHits.Add(1)
+		switch r.URL.Path {
+		case "/org/repo/resolve/main/model.bin":
+			if poisoned {
+				return makeBodyResp(http.StatusOK, "POISON!", nil), nil
+			}
+		case "/org/repo/resolve/" + testCommit1 + "/model.bin":
+			return makeBodyResp(http.StatusOK, "v1-body", nil), nil
+		case "/org/repo/resolve/" + testCommit3 + "/model.bin":
+			return makeBodyResp(http.StatusOK, "v3-body", nil), nil
+		}
+		return makeResp(http.StatusNotFound, 0, nil), nil
+	}, 2*time.Minute)
+	h.now = func() time.Time { return now }
+
+	// Warm ref for main -> testCommit1, then poison /resolve/main/ to verify GET fetches via commit-pinned URL.
+	doReq(h, http.MethodHead, "/org/repo/resolve/main/model.bin", nil)
+	poisoned = true
+	if rec := doReq(h, http.MethodGet, "/org/repo/resolve/main/model.bin", nil); rec.Code != http.StatusOK || rec.Body.String() != "v1-body" || rec.Header().Get("X-Repo-Commit") != testCommit1 {
+		t.Fatalf("pinned GET: code=%d body=%q commit=%q", rec.Code, rec.Body.String(), rec.Header().Get("X-Repo-Commit"))
+	}
+
+	// After RefTTL expires, unchanged ETag revalidates HEAD without re-downloading blob; changed ETag fetches new blob.
+	commit, now = testCommit2, now.Add(5*time.Minute)
+	if rec := doReq(h, http.MethodGet, "/org/repo/resolve/main/model.bin", nil); rec.Code != http.StatusOK || rec.Body.String() != "v1-body" || rec.Header().Get("X-Repo-Commit") != testCommit2 || headHits.Load() != 2 || getHits.Load() != 1 {
+		t.Fatalf("revalidated GET: code=%d body=%q commit=%q head=%d get=%d", rec.Code, rec.Body.String(), rec.Header().Get("X-Repo-Commit"), headHits.Load(), getHits.Load())
+	}
+	commit, etag, now = testCommit3, `"new-etag"`, now.Add(5*time.Minute)
+	if rec := doReq(h, http.MethodGet, "/org/repo/resolve/main/model.bin", nil); rec.Code != http.StatusOK || rec.Body.String() != "v3-body" || rec.Header().Get("X-Repo-Commit") != testCommit3 || getHits.Load() != 2 {
+		t.Fatalf("updated ETag GET: code=%d body=%q commit=%q get=%d", rec.Code, rec.Body.String(), rec.Header().Get("X-Repo-Commit"), getHits.Load())
+	}
 }
