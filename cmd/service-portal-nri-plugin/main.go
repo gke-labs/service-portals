@@ -68,6 +68,7 @@ type podNetworkState struct {
 type portalPlugin struct {
 	cfg          pluginConfig
 	mu           sync.Mutex
+	netfilterMu  sync.Mutex
 	pods         map[string]podNetworkState
 	activePods   map[string]portals.PodInfo
 	runIptables  func([][]string) error
@@ -284,7 +285,7 @@ func buildHostCleanupRules(hostIface string) [][]string {
 
 func runNetfilter(bin string, ruleCmds [][]string) error {
 	for _, args := range ruleCmds {
-		cmd := exec.Command(bin, args...)
+		cmd := exec.Command(bin, append([]string{"-w"}, args...)...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			if errors.Is(err, exec.ErrNotFound) {
@@ -304,6 +305,124 @@ func runNetfilter(bin string, ruleCmds [][]string) error {
 			}
 			return fmt.Errorf("%s %v failed: %w (output: %s)", bin, args, err, out)
 		}
+	}
+	return nil
+}
+
+// parseIptablesSaveRules counts existing "-A ..." rules per table from an
+// iptables-save / ip6tables-save snapshot so restore batches know which jump
+// rules already exist without spawning per-rule iptables -C subprocesses.
+func parseIptablesSaveRules(snapshot string) map[string]map[string]int {
+	counts := make(map[string]map[string]int)
+	var table string
+	for _, line := range strings.Split(snapshot, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "*"):
+			table = line[1:]
+		case line == "COMMIT":
+			table = ""
+		case table != "" && strings.HasPrefix(line, "-A "):
+			if counts[table] == nil {
+				counts[table] = make(map[string]int)
+			}
+			counts[table][line]++
+		}
+	}
+	return counts
+}
+
+type restoreTable struct {
+	name       string
+	chains     []string
+	seenChains map[string]bool
+	jumps      []string
+	rules      []string
+}
+
+// buildNetfilterRestoreInput converts per-command rules into a single
+// iptables-restore --noflush payload covering all tables. With --noflush,
+// declaring :<chain> - [0:0] creates or atomically flushes each user chain
+// within the commit (eliminating the empty-chain window during reconciliation)
+// without disturbing host built-in chains. Jump deletions (-D) are emitted only
+// for jumps observed in existingRules (and ordered ahead of -A appends) so
+// jump replacement is atomic, idempotent, and self-healing across duplicates.
+func buildNetfilterRestoreInput(ruleCmds [][]string, existingRules map[string]map[string]int) (string, error) {
+	var tables []*restoreTable
+	byName := make(map[string]*restoreTable)
+
+	getTable := func(name string) *restoreTable {
+		if t, ok := byName[name]; ok {
+			return t
+		}
+		t := &restoreTable{name: name, seenChains: make(map[string]bool)}
+		byName[name] = t
+		tables = append(tables, t)
+		return t
+	}
+
+	for _, args := range ruleCmds {
+		if len(args) < 4 || args[0] != "-t" {
+			return "", fmt.Errorf("unexpected netfilter rule format: %v", args)
+		}
+		table := getTable(args[1])
+		switch args[2] {
+		case "-N":
+			if !table.seenChains[args[3]] {
+				table.seenChains[args[3]] = true
+				table.chains = append(table.chains, fmt.Sprintf(":%s - [0:0]", args[3]))
+			}
+		case "-F":
+			// :<chain> - [0:0] with --noflush flushes an existing user chain atomically.
+		case "-D":
+			spec := strings.Join(args[3:], " ")
+			for range existingRules[table.name]["-A "+spec] {
+				table.jumps = append(table.jumps, "-D "+spec)
+			}
+		case "-I":
+			table.jumps = append(table.jumps, strings.Join(args[2:], " "))
+		default:
+			table.rules = append(table.rules, strings.Join(args[2:], " "))
+		}
+	}
+
+	var b strings.Builder
+	for _, t := range tables {
+		fmt.Fprintf(&b, "*%s\n", t.name)
+		for _, section := range [][]string{t.chains, t.jumps, t.rules} {
+			for _, line := range section {
+				b.WriteString(line)
+				b.WriteByte('\n')
+			}
+		}
+		b.WriteString("COMMIT\n")
+	}
+	return b.String(), nil
+}
+
+// runNetfilterRestore applies ruleCmds in a single atomic restore commit using
+// one saveBin snapshot to determine existing jump rules. Missing or failing
+// binaries fail closed.
+func runNetfilterRestore(saveBin, restoreBin string, ruleCmds [][]string) error {
+	if len(ruleCmds) == 0 {
+		return nil
+	}
+	saveOut, err := exec.Command(saveBin).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s failed: %w (output: %s)", saveBin, err, strings.TrimSpace(string(saveOut)))
+	}
+	input, err := buildNetfilterRestoreInput(ruleCmds, parseIptablesSaveRules(string(saveOut)))
+	if err != nil {
+		return err
+	}
+	if input == "" {
+		return nil
+	}
+	cmd := exec.Command(restoreBin, "--noflush", "-w")
+	cmd.Stdin = strings.NewReader(input)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s --noflush -w failed: %w (output: %s)", restoreBin, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -333,12 +452,38 @@ func (p *portalPlugin) executeIp6tables(ruleCmds [][]string) error {
 	return runIp6tables(ruleCmds)
 }
 
-func (p *portalPlugin) installHostIptablesRules(hostIface string) error {
-	rules := buildHostIptablesRules(hostIface, p.cfg.proxyHost, p.cfg.proxyPort, p.cfg.proxyHTTPSPort, p.cfg.proxyDNSPort)
-	return p.executeIptables(rules)
+func buildBatchHostRules(hostIfaces []string, build func(string) [][]string) [][]string {
+	var rules [][]string
+	seen := make(map[string]bool, len(hostIfaces))
+	for _, hostIface := range hostIfaces {
+		if seen[hostIface] {
+			continue
+		}
+		seen[hostIface] = true
+		rules = append(rules, build(hostIface)...)
+	}
+	return rules
 }
 
-func (p *portalPlugin) installHostIp6tablesRules(hostIface string) error {
+func (p *portalPlugin) installHostIptablesRules(hostIfaces ...string) error {
+	rules := buildBatchHostRules(hostIfaces, func(hostIface string) [][]string {
+		return buildHostIptablesRules(hostIface, p.cfg.proxyHost, p.cfg.proxyPort, p.cfg.proxyHTTPSPort, p.cfg.proxyDNSPort)
+	})
+	if len(rules) == 0 {
+		return nil
+	}
+	if p.runIptables != nil {
+		return p.runIptables(rules)
+	}
+	p.netfilterMu.Lock()
+	defer p.netfilterMu.Unlock()
+	return runNetfilterRestore("iptables-save", "iptables-restore", rules)
+}
+
+func (p *portalPlugin) installHostIp6tablesRules(hostIfaces ...string) error {
+	if len(hostIfaces) == 0 {
+		return nil
+	}
 	proxyHostV6 := p.cfg.proxyHostV6
 	if proxyHostV6 == "" {
 		proxyHostV6 = networking.DiscoverNodeIPv6()
@@ -346,11 +491,23 @@ func (p *portalPlugin) installHostIp6tablesRules(hostIface string) error {
 	if proxyHostV6 == "" {
 		return errors.New("dual-stack pod but no IPv6 proxy address: set PROXY_HOST_V6")
 	}
-	rules := buildHostIp6tablesRules(hostIface, proxyHostV6, p.cfg.proxyPort, p.cfg.proxyHTTPSPort, p.cfg.proxyDNSPort)
-	return p.executeIp6tables(rules)
+	rules := buildBatchHostRules(hostIfaces, func(hostIface string) [][]string {
+		return buildHostIp6tablesRules(hostIface, proxyHostV6, p.cfg.proxyPort, p.cfg.proxyHTTPSPort, p.cfg.proxyDNSPort)
+	})
+	if p.runIp6tables != nil {
+		return p.runIp6tables(rules)
+	}
+	if p.runIptables != nil {
+		return p.runIptables(rules)
+	}
+	p.netfilterMu.Lock()
+	defer p.netfilterMu.Unlock()
+	return runNetfilterRestore("ip6tables-save", "ip6tables-restore", rules)
 }
 
 func (p *portalPlugin) removeHostIptablesRules(hostIface string) error {
+	p.netfilterMu.Lock()
+	defer p.netfilterMu.Unlock()
 	rules := buildHostCleanupRules(hostIface)
 	if err := p.executeIptables(rules); err != nil {
 		return err
@@ -482,23 +639,43 @@ func (p *portalPlugin) startProxySyncLoop(ctx context.Context) {
 	}()
 }
 
-func (p *portalPlugin) configurePod(ctx context.Context, pod *api.PodSandbox) error {
-	log := klog.FromContext(ctx)
-	log.Info("Configuring pod sandbox", "pod", podID(pod), "id", pod.Id)
+func buildPodInfo(pod *api.PodSandbox, state podNetworkState) portals.PodInfo {
+	var ips []string
+	if len(pod.Ips) > 0 {
+		ips = pod.Ips
+	} else {
+		if state.podIP != "" {
+			ips = append(ips, state.podIP)
+		}
+		if state.podIPv6 != "" {
+			ips = append(ips, state.podIPv6)
+		}
+	}
+	return portals.PodInfo{
+		UID:         pod.Uid,
+		Namespace:   pod.Namespace,
+		Name:        pod.Name,
+		IPs:         ips,
+		Annotations: pod.Annotations,
+		Labels:      pod.Labels,
+	}
+}
 
+func (p *portalPlugin) resolvePodNetwork(ctx context.Context, pod *api.PodSandbox) (podNetworkState, error) {
+	log := klog.FromContext(ctx)
 	runtimeClass := getRuntimeClass(pod)
 	if err := p.validateRuntime(pod); err != nil {
-		return err
+		return podNetworkState{}, err
 	}
 
 	netnsPath, err := p.findNetnsPath(pod)
 	if err != nil {
-		return fmt.Errorf("unable to determine netns path for pod %s: %w", podID(pod), err)
+		return podNetworkState{}, fmt.Errorf("unable to determine netns path for pod %s: %w", podID(pod), err)
 	}
 
 	hostIface, _, err := p.findHostInterface(ctx, pod, netnsPath)
 	if err != nil {
-		return fmt.Errorf("unable to find host interface for pod %s: %w", podID(pod), err)
+		return podNetworkState{}, fmt.Errorf("unable to find host interface for pod %s: %w", podID(pod), err)
 	}
 
 	var ips []string
@@ -508,32 +685,43 @@ func (p *portalPlugin) configurePod(ctx context.Context, pod *api.PodSandbox) er
 	podIPv4, podIPv6, err := networking.DiscoverPodIPs(ctx, ips, netnsPath)
 	if err != nil {
 		log.Error(err, "Failed to discover pod IPs", "pod", podID(pod))
-		return fmt.Errorf("discover pod IPs for %s: %w", podID(pod), err)
-	}
-	isDualStack := (podIPv6 != "")
-
-	if err := p.installHostIptablesRules(hostIface); err != nil {
-		return fmt.Errorf("install host iptables rules on %s for pod %s: %w", hostIface, podID(pod), err)
+		return podNetworkState{}, fmt.Errorf("discover pod IPs for %s: %w", podID(pod), err)
 	}
 
-	if isDualStack {
-		if err := p.installHostIp6tablesRules(hostIface); err != nil {
-			log.Error(err, "Failed to install host ip6tables rules", "pod", podID(pod), "hostIface", hostIface)
-			return fmt.Errorf("install host ip6tables rules on %s for pod %s: %w", hostIface, podID(pod), err)
+	return podNetworkState{
+		hostInterface: hostIface,
+		podIP:         podIPv4,
+		podIPv6:       podIPv6,
+		isDualStack:   podIPv6 != "",
+		runtimeClass:  runtimeClass,
+	}, nil
+}
+
+func (p *portalPlugin) configurePod(ctx context.Context, pod *api.PodSandbox) error {
+	log := klog.FromContext(ctx)
+	log.Info("Configuring pod sandbox", "pod", podID(pod), "id", pod.Id)
+
+	state, err := p.resolvePodNetwork(ctx, pod)
+	if err != nil {
+		return err
+	}
+
+	if err := p.installHostIptablesRules(state.hostInterface); err != nil {
+		return fmt.Errorf("install host iptables rules on %s for pod %s: %w", state.hostInterface, podID(pod), err)
+	}
+
+	if state.isDualStack {
+		if err := p.installHostIp6tablesRules(state.hostInterface); err != nil {
+			log.Error(err, "Failed to install host ip6tables rules", "pod", podID(pod), "hostIface", state.hostInterface)
+			return fmt.Errorf("install host ip6tables rules on %s for pod %s: %w", state.hostInterface, podID(pod), err)
 		}
 	}
 
 	p.mu.Lock()
-	p.pods[pod.Id] = podNetworkState{
-		hostInterface: hostIface,
-		podIP:         podIPv4,
-		podIPv6:       podIPv6,
-		isDualStack:   isDualStack,
-		runtimeClass:  runtimeClass,
-	}
+	p.pods[pod.Id] = state
 	p.mu.Unlock()
 
-	log.Info("Successfully installed host-side netfilter rules for pod", "pod", podID(pod), "hostIface", hostIface, "podIPv4", podIPv4, "podIPv6", podIPv6, "dualStack", isDualStack, "runtimeClass", runtimeClass)
+	log.Info("Successfully installed host-side netfilter rules for pod", "pod", podID(pod), "hostIface", state.hostInterface, "podIPv4", state.podIP, "podIPv6", state.podIPv6, "dualStack", state.isDualStack, "runtimeClass", state.runtimeClass)
 	return nil
 }
 
@@ -603,8 +791,15 @@ func (p *portalPlugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, 
 	log := klog.FromContext(ctx)
 	log.Info("Synchronize called", "pods", len(pods), "containers", len(containers))
 
+	type resolvedPod struct {
+		pod   *api.PodSandbox
+		state podNetworkState
+	}
+
 	var syncErrors []error
-	var syncedPods []portals.PodInfo
+	var resolved []resolvedPod
+	var v4Ifaces []string
+	var v6Ifaces []string
 
 	p.mu.Lock()
 	p.activePods = make(map[string]portals.PodInfo)
@@ -615,40 +810,43 @@ func (p *portalPlugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, 
 			continue
 		}
 		log.Info("Synchronizing existing intercepted pod sandbox", "pod", podID(pod), "id", pod.Id)
-		if err := p.configurePod(ctx, pod); err != nil {
+		state, err := p.resolvePodNetwork(ctx, pod)
+		if err != nil {
 			log.Error(err, "Error synchronizing rules for pod", "pod", podID(pod))
 			syncErrors = append(syncErrors, fmt.Errorf("pod %s: %w", podID(pod), err))
-		} else {
-			p.mu.Lock()
-			state := p.pods[pod.Id]
-			p.mu.Unlock()
-
-			var ips []string
-			if len(pod.Ips) > 0 {
-				ips = pod.Ips
-			} else {
-				if state.podIP != "" {
-					ips = append(ips, state.podIP)
-				}
-				if state.podIPv6 != "" {
-					ips = append(ips, state.podIPv6)
-				}
-			}
-			info := portals.PodInfo{
-				UID:         pod.Uid,
-				Namespace:   pod.Namespace,
-				Name:        pod.Name,
-				IPs:         ips,
-				Annotations: pod.Annotations,
-				Labels:      pod.Labels,
-			}
-			syncedPods = append(syncedPods, info)
-
-			p.mu.Lock()
-			p.activePods[pod.Uid] = info
-			p.mu.Unlock()
+			continue
+		}
+		resolved = append(resolved, resolvedPod{pod: pod, state: state})
+		v4Ifaces = append(v4Ifaces, state.hostInterface)
+		if state.isDualStack {
+			v6Ifaces = append(v6Ifaces, state.hostInterface)
 		}
 	}
+
+	// Apply all matched pods in a single iptables-restore (and ip6tables-restore) commit
+	// so Synchronize stays O(1) forks and completes synchronously within containerd's 2s timeout.
+	if len(v4Ifaces) > 0 {
+		if err := p.installHostIptablesRules(v4Ifaces...); err != nil {
+			log.Error(err, "Failed to install host iptables rules batch", "pods", len(v4Ifaces))
+			return nil, fmt.Errorf("install host iptables rules batch: %w", err)
+		}
+	}
+	if len(v6Ifaces) > 0 {
+		if err := p.installHostIp6tablesRules(v6Ifaces...); err != nil {
+			log.Error(err, "Failed to install host ip6tables rules batch", "pods", len(v6Ifaces))
+			return nil, fmt.Errorf("install host ip6tables rules batch: %w", err)
+		}
+	}
+
+	var syncedPods []portals.PodInfo
+	p.mu.Lock()
+	for _, rp := range resolved {
+		p.pods[rp.pod.Id] = rp.state
+		info := buildPodInfo(rp.pod, rp.state)
+		p.activePods[rp.pod.Uid] = info
+		syncedPods = append(syncedPods, info)
+	}
+	p.mu.Unlock()
 
 	if len(syncedPods) > 0 {
 		if err := p.notifyPodUpdate(ctx, http.MethodPut, "/api/v1/pods", syncedPods); err != nil {
@@ -679,26 +877,7 @@ func (p *portalPlugin) RunPodSandbox(ctx context.Context, pod *api.PodSandbox) e
 	state := p.pods[pod.Id]
 	p.mu.Unlock()
 
-	var ips []string
-	if len(pod.Ips) > 0 {
-		ips = pod.Ips
-	} else {
-		if state.podIP != "" {
-			ips = append(ips, state.podIP)
-		}
-		if state.podIPv6 != "" {
-			ips = append(ips, state.podIPv6)
-		}
-	}
-
-	info := portals.PodInfo{
-		UID:         pod.Uid,
-		Namespace:   pod.Namespace,
-		Name:        pod.Name,
-		IPs:         ips,
-		Annotations: pod.Annotations,
-		Labels:      pod.Labels,
-	}
+	info := buildPodInfo(pod, state)
 
 	if err := p.notifyPodUpdate(ctx, http.MethodPost, "/api/v1/pods", info); err != nil {
 		log.Error(err, "Failed to register pod with proxy", "pod", podID(pod))
