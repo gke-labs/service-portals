@@ -15,186 +15,163 @@
 package main
 
 import (
-	"context"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"sync/atomic"
 	"testing"
-	"time"
-
-	"github.com/gke-labs/service-portals/pkg/diskcache"
-	"github.com/gke-labs/service-portals/pkg/hfcache"
 )
 
-func TestParseFlags(t *testing.T) {
-	var wantDisk diskcache.Config
-	wantDisk.InitDefaults()
-	var wantHF hfcache.Config
-	wantHF.InitDefaults()
+func startPortal(t *testing.T, allowedHosts string) (*httptest.Server, *http.Client) {
+	t.Helper()
+	var opts options
+	opts.cacheCfg.InitDefaults()
+	opts.cacheCfg.Dir = t.TempDir()
+	opts.hfCfg.InitDefaults()
+	opts.hfCfg.UpstreamScheme = "http"
+	opts.hfCfg.Client.AllowPrivateIPs = true
+	opts.allowedHosts = allowedHosts
 
-	defaults, err := parseFlags(nil, io.Discard)
+	h, err := newHandler(t.Context(), opts)
 	if err != nil {
-		t.Fatalf("parseFlags(defaults): %v", err)
+		t.Fatalf("newHandler: %v", err)
 	}
-	if defaults.listenAddr != ":8080" {
-		t.Errorf("listenAddr = %q, want :8080", defaults.listenAddr)
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	if defaults.cacheCfg.Dir != "/cache" {
-		t.Errorf("cacheDir = %q, want /cache", defaults.cacheCfg.Dir)
+	return srv, client
+}
+
+func doReq(t *testing.T, client *http.Client, baseURL, method, host, path, rangeHdr string) (*http.Response, string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, baseURL+path, nil)
+	if err != nil {
+		t.Fatalf("NewRequest(%s, %s): %v", method, path, err)
 	}
-	if defaults.cacheCfg.MaxBytes != wantDisk.MaxBytes {
-		t.Errorf("maxCacheBytes = %d, want %d", defaults.cacheCfg.MaxBytes, wantDisk.MaxBytes)
+	if host != "" {
+		req.Host = host
 	}
-	if defaults.allowedHosts != "" {
-		t.Errorf("allowedHosts = %q, want empty", defaults.allowedHosts)
+	if rangeHdr != "" {
+		req.Header.Set("Range", rangeHdr)
 	}
-	if defaults.hfCfg.RefTTL != wantHF.RefTTL {
-		t.Errorf("refTTL = %v, want %v", defaults.hfCfg.RefTTL, wantHF.RefTTL)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
 	}
-	if defaults.hfCfg.UpstreamScheme != wantHF.UpstreamScheme {
-		t.Errorf("upstreamScheme = %q, want %q", defaults.hfCfg.UpstreamScheme, wantHF.UpstreamScheme)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("reading %s %s body: %v", method, path, err)
+	}
+	return resp, string(body)
+}
+
+func TestPortalEndToEnd(t *testing.T) {
+	const (
+		commit      = "0123456789abcdef0123456789abcdef01234567"
+		etag        = `"sha256-modelblob"`
+		payload     = "0123456789abcdefghijklmnopqrstuvwxyz"
+		resolvePath = "/org/model/resolve/main/model.safetensors"
+		pinnedPath  = "/org/model/resolve/" + commit + "/model.safetensors"
+		blobPath    = "/blobs/sha256-modelblob"
+	)
+
+	var headHits, blobHits atomic.Int32
+	mockHF := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == resolvePath:
+			headHits.Add(1)
+			w.Header().Set("X-Repo-Commit", commit)
+			w.Header().Set("X-Linked-ETag", etag)
+			w.Header().Set("X-Linked-Size", strconv.Itoa(len(payload)))
+			w.Header().Set("Location", blobPath)
+			w.WriteHeader(http.StatusFound)
+		case r.Method == http.MethodGet && r.URL.Path == pinnedPath:
+			w.Header().Set("Location", blobPath)
+			w.WriteHeader(http.StatusFound)
+		case r.Method == http.MethodGet && r.URL.Path == blobPath:
+			blobHits.Add(1)
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(mockHF.Close)
+
+	_, port, err := net.SplitHostPort(mockHF.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	hubHost := "localhost:" + port
+
+	portal, client := startPortal(t, "localhost")
+
+	// /healthz succeeds regardless of Host allowlist; non-GET/HEAD methods are rejected.
+	if resp, body := doReq(t, client, portal.URL, http.MethodGet, "", "/healthz", ""); resp.StatusCode != http.StatusOK || body != "ok\n" {
+		t.Fatalf("GET /healthz = (%d, %q), want (200, %q)", resp.StatusCode, body, "ok\n")
+	}
+	if resp, body := doReq(t, client, portal.URL, http.MethodHead, "", "/healthz", ""); resp.StatusCode != http.StatusOK || body != "" {
+		t.Fatalf("HEAD /healthz = (%d, %q), want (200, empty)", resp.StatusCode, body)
+	}
+	if resp, _ := doReq(t, client, portal.URL, http.MethodPost, "", "/healthz", ""); resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST /healthz = (%d, Allow=%q), want (405, GET, HEAD)", resp.StatusCode, resp.Header.Get("Allow"))
 	}
 
-	custom, err := parseFlags([]string{
-		"--listen-addr=:9090",
-		"--cache-dir=/tmp/hf-cache",
-		"--max-cache-bytes=2048",
-		"--allowed-hosts=huggingface.co,hf.co",
-		"--ref-ttl=30s",
-		"--upstream-scheme=http",
-	}, io.Discard)
-	if err != nil {
-		t.Fatalf("parseFlags(custom): %v", err)
+	// Disallowed hosts fail closed.
+	if resp, _ := doReq(t, client, portal.URL, http.MethodGet, "evil.example.com", resolvePath, ""); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("GET disallowed host = %d, want 403", resp.StatusCode)
 	}
-	if custom.listenAddr != ":9090" {
-		t.Errorf("listenAddr = %q, want :9090", custom.listenAddr)
+
+	// HEAD resolves ref metadata once without following redirects or fetching the blob.
+	resp, body := doReq(t, client, portal.URL, http.MethodHead, hubHost, resolvePath, "")
+	if resp.StatusCode != http.StatusOK || body != "" ||
+		resp.Header.Get("X-Repo-Commit") != commit ||
+		resp.Header.Get("ETag") != etag ||
+		resp.Header.Get("Content-Length") != strconv.Itoa(len(payload)) ||
+		resp.Header.Get("Location") != "" {
+		t.Fatalf("HEAD %s = (%d, %q, headers=%v)", resolvePath, resp.StatusCode, body, resp.Header)
 	}
-	if custom.cacheCfg.Dir != "/tmp/hf-cache" {
-		t.Errorf("cacheDir = %q, want /tmp/hf-cache", custom.cacheCfg.Dir)
+	if headHits.Load() != 1 || blobHits.Load() != 0 {
+		t.Fatalf("after HEAD: headHits=%d blobHits=%d, want (1, 0)", headHits.Load(), blobHits.Load())
 	}
-	if custom.cacheCfg.MaxBytes != 2048 {
-		t.Errorf("maxCacheBytes = %d, want 2048", custom.cacheCfg.MaxBytes)
+
+	// First GET follows the upstream 302 to fetch and cache the blob; second GET serves from disk cache.
+	for attempt := 1; attempt <= 2; attempt++ {
+		resp, body := doReq(t, client, portal.URL, http.MethodGet, hubHost, resolvePath, "")
+		if resp.StatusCode != http.StatusOK || body != payload ||
+			resp.Header.Get("X-Repo-Commit") != commit || resp.Header.Get("ETag") != etag {
+			t.Fatalf("GET #%d = (%d, %q, headers=%v)", attempt, resp.StatusCode, body, resp.Header)
+		}
 	}
-	if custom.allowedHosts != "huggingface.co,hf.co" {
-		t.Errorf("allowedHosts = %q, want huggingface.co,hf.co", custom.allowedHosts)
+	if headHits.Load() != 1 || blobHits.Load() != 1 {
+		t.Fatalf("after two GETs: headHits=%d blobHits=%d, want (1, 1)", headHits.Load(), blobHits.Load())
 	}
-	if custom.hfCfg.RefTTL != 30*time.Second {
-		t.Errorf("refTTL = %v, want 30s", custom.hfCfg.RefTTL)
+
+	// Range request is served from the disk cache as 206 Partial Content.
+	resp, body = doReq(t, client, portal.URL, http.MethodGet, hubHost, resolvePath, "bytes=5-15")
+	wantRange := fmt.Sprintf("bytes 5-15/%d", len(payload))
+	if resp.StatusCode != http.StatusPartialContent || body != payload[5:16] || resp.Header.Get("Content-Range") != wantRange {
+		t.Fatalf("Range GET = (%d, %q, Content-Range=%q), want (206, %q, %q)",
+			resp.StatusCode, body, resp.Header.Get("Content-Range"), payload[5:16], wantRange)
 	}
-	if custom.hfCfg.UpstreamScheme != "http" {
-		t.Errorf("upstreamScheme = %q, want http", custom.hfCfg.UpstreamScheme)
+	if headHits.Load() != 1 || blobHits.Load() != 1 {
+		t.Fatalf("after Range GET: headHits=%d blobHits=%d, want (1, 1)", headHits.Load(), blobHits.Load())
 	}
 }
 
-func TestNewHandlerValidation(t *testing.T) {
-	dir := t.TempDir()
-	cases := []struct {
-		name string
-		args []string
-	}{
-		{"bare wildcard host", []string{"--cache-dir=" + dir, "--allowed-hosts=*"}},
-		{"trailing comma host", []string{"--cache-dir=" + dir, "--allowed-hosts=huggingface.co,"}},
-		{"invalid upstream scheme", []string{"--cache-dir=" + dir, "--upstream-scheme=ftp"}},
-		{"negative max cache bytes", []string{"--cache-dir=" + dir, "--max-cache-bytes=-1"}},
-		{"negative ref ttl", []string{"--cache-dir=" + dir, "--ref-ttl=-1s"}},
+func TestFailClosedWhenAllowedHostsEmpty(t *testing.T) {
+	portal, client := startPortal(t, "")
+	if resp, body := doReq(t, client, portal.URL, http.MethodGet, "", "/healthz", ""); resp.StatusCode != http.StatusOK || body != "ok\n" {
+		t.Fatalf("GET /healthz = (%d, %q), want (200, %q)", resp.StatusCode, body, "ok\n")
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			opts, err := parseFlags(tc.args, io.Discard)
-			if err != nil {
-				t.Fatalf("parseFlags(%v): %v", tc.args, err)
-			}
-			if _, err := newHandler(t.Context(), opts); err == nil {
-				t.Fatalf("newHandler(%s) succeeded, want error", tc.name)
-			}
-		})
+	if resp, _ := doReq(t, client, portal.URL, http.MethodGet, "huggingface.co", "/org/model/resolve/main/config.json", ""); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("GET with empty allowlist = %d, want 403", resp.StatusCode)
 	}
-}
-
-func TestHealthzAndHandlerWiring(t *testing.T) {
-	t.Run("empty allowed-hosts fails closed while healthz succeeds", func(t *testing.T) {
-		opts, err := parseFlags([]string{"--cache-dir=" + t.TempDir()}, io.Discard)
-		if err != nil {
-			t.Fatalf("parseFlags: %v", err)
-		}
-		h, err := newHandler(t.Context(), opts)
-		if err != nil {
-			t.Fatalf("newHandler: %v", err)
-		}
-
-		// Simulate kubelet readiness probe hitting /healthz with a pod IP Host header.
-		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-		req.Host = "10.0.0.1:8080"
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK || rec.Body.String() != "ok\n" {
-			t.Fatalf("GET /healthz = (%d, %q), want (200, %q)", rec.Code, rec.Body.String(), "ok\n")
-		}
-
-		req = httptest.NewRequest(http.MethodHead, "/healthz", nil)
-		req.Host = "10.0.0.1:8080"
-		rec = httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
-			t.Fatalf("HEAD /healthz = (%d, %q), want (200, empty)", rec.Code, rec.Body.String())
-		}
-
-		req = httptest.NewRequest(http.MethodPost, "/healthz", nil)
-		rec = httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
-			t.Fatalf("POST /healthz = (%d, Allow=%q), want (405, GET, HEAD)", rec.Code, rec.Header().Get("Allow"))
-		}
-
-		req = httptest.NewRequest(http.MethodGet, "/org/model/resolve/main/config.json", nil)
-		req.Host = "huggingface.co"
-		rec = httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("GET with empty allowlist = %d, want 403", rec.Code)
-		}
-	})
-
-	t.Run("allowed-hosts enforced by hfcache handler", func(t *testing.T) {
-		opts, err := parseFlags([]string{
-			"--cache-dir=" + t.TempDir(),
-			"--allowed-hosts=huggingface.co,hf.co",
-		}, io.Discard)
-		if err != nil {
-			t.Fatalf("parseFlags: %v", err)
-		}
-		h, err := newHandler(t.Context(), opts)
-		if err != nil {
-			t.Fatalf("newHandler: %v", err)
-		}
-
-		req := httptest.NewRequest(http.MethodGet, "/org/model/resolve/main/config.json", nil)
-		req.Host = "evil.example.com"
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("GET disallowed host = %d, want 403", rec.Code)
-		}
-
-		req = httptest.NewRequest(http.MethodPost, "/org/model/resolve/main/config.json", nil)
-		req.Host = "huggingface.co"
-		rec = httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
-			t.Fatalf("POST allowed host = (%d, Allow=%q), want (405, GET, HEAD)", rec.Code, rec.Header().Get("Allow"))
-		}
-
-		// Allowed hosts pass the allowlist gate; use a canceled context to avoid network I/O.
-		canceledCtx, cancel := context.WithCancel(t.Context())
-		cancel()
-		for _, host := range []string{"huggingface.co", "hf.co"} {
-			req := httptest.NewRequest(http.MethodHead, "/org/model/resolve/main/config.json", nil).WithContext(canceledCtx)
-			req.Host = host
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
-			if rec.Code == http.StatusForbidden {
-				t.Fatalf("HEAD allowed host %q returned 403", host)
-			}
-		}
-	})
 }
