@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -58,6 +59,8 @@ func runServer() {
 		port = "8080"
 	}
 
+	var goproxyListHits atomic.Int32
+
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.Printf("Received request: %s %s (Host: %s)", r.Method, r.URL.Path, r.Host)
 		if strings.HasSuffix(r.URL.Path, "/info/refs") && r.URL.Query().Get("service") == "git-upload-pack" {
@@ -69,10 +72,33 @@ func runServer() {
 			}
 			return
 		}
-		if r.URL.Path == "/example.com/mod/@v/v1.0.0.info" {
+		switch r.URL.Path {
+		case "/example.com/mod/@v/v1.0.0.info", "/example.com/head/@v/v1.2.3.info":
 			w.Header().Set("Content-Type", "application/json")
 			if _, err := w.Write([]byte(`{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`)); err != nil {
 				log.Printf("Failed to write goproxy info response: %v", err)
+			}
+			return
+		case "/example.com/mod/@v/v1.0.0.mod":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			if _, err := w.Write([]byte("module example.com/mod\n\ngo 1.21\n")); err != nil {
+				log.Printf("Failed to write goproxy mod response: %v", err)
+			}
+			return
+		case "/example.com/mod/@v/v1.0.0.zip":
+			w.Header().Set("Content-Type", "application/zip")
+			if _, err := w.Write([]byte("fake-goproxy-zip-payload")); err != nil {
+				log.Printf("Failed to write goproxy zip response: %v", err)
+			}
+			return
+		case "/example.com/mod/@v/list":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			body := "v1.0.0\n"
+			if goproxyListHits.Add(1) > 1 {
+				body = "v1.0.0\nv1.1.0\n"
+			}
+			if _, err := w.Write([]byte(body)); err != nil {
+				log.Printf("Failed to write goproxy list response: %v", err)
 			}
 			return
 		}
