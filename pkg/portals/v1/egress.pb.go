@@ -552,7 +552,17 @@ type HttpRuleEffects struct {
 	//
 	// +k8s:optional
 	// +k8s:customValidation # format
-	BackendUrl    string `protobuf:"bytes,1000,opt,name=backend_url,json=backendUrl,proto3" json:"backend_url,omitempty"`
+	BackendUrl string `protobuf:"bytes,1000,opt,name=backend_url,json=backendUrl,proto3" json:"backend_url,omitempty"`
+	// Sets static request headers on requests forwarded to backend_url,
+	// overwriting any client-supplied values. Requires backend_url. Header names
+	// must be unique case-insensitively and must not be hop-by-hop, framing,
+	// X-Forwarded-For, or credential headers (Authorization, Cookie).
+	//
+	// +k8s:optional
+	// +k8s:maxItems=16
+	// +k8s:listType=map
+	// +k8s:listMapKey=header
+	SetHeaders    []*StaticHeader `protobuf:"bytes,1001,rep,name=set_headers,json=setHeaders,proto3" json:"set_headers,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -601,6 +611,68 @@ func (x *HttpRuleEffects) GetBackendUrl() string {
 	return ""
 }
 
+func (x *HttpRuleEffects) GetSetHeaders() []*StaticHeader {
+	if x != nil {
+		return x.SetHeaders
+	}
+	return nil
+}
+
+// StaticHeader sets a static request header on requests forwarded to backend_url.
+type StaticHeader struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// +k8s:required
+	Header string `protobuf:"bytes,1,opt,name=header,proto3" json:"header,omitempty"`
+	// +k8s:optional
+	Value         string `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StaticHeader) Reset() {
+	*x = StaticHeader{}
+	mi := &file_pkg_portals_v1_egress_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StaticHeader) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StaticHeader) ProtoMessage() {}
+
+func (x *StaticHeader) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_portals_v1_egress_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StaticHeader.ProtoReflect.Descriptor instead.
+func (*StaticHeader) Descriptor() ([]byte, []int) {
+	return file_pkg_portals_v1_egress_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *StaticHeader) GetHeader() string {
+	if x != nil {
+		return x.Header
+	}
+	return ""
+}
+
+func (x *StaticHeader) GetValue() string {
+	if x != nil {
+		return x.Value
+	}
+	return ""
+}
+
 // CredentialHeader replaces the value of an HTTP request header with a
 // credential. The Actor sends the header with a placeholder value, such as
 // `Authorization: <something>`; the gateway discards that value and forwards
@@ -641,7 +713,7 @@ type CredentialHeader struct {
 
 func (x *CredentialHeader) Reset() {
 	*x = CredentialHeader{}
-	mi := &file_pkg_portals_v1_egress_proto_msgTypes[8]
+	mi := &file_pkg_portals_v1_egress_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -653,7 +725,7 @@ func (x *CredentialHeader) String() string {
 func (*CredentialHeader) ProtoMessage() {}
 
 func (x *CredentialHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_egress_proto_msgTypes[8]
+	mi := &file_pkg_portals_v1_egress_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -666,7 +738,7 @@ func (x *CredentialHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CredentialHeader.ProtoReflect.Descriptor instead.
 func (*CredentialHeader) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_egress_proto_rawDescGZIP(), []int{8}
+	return file_pkg_portals_v1_egress_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *CredentialHeader) GetHeader() string {
@@ -723,7 +795,7 @@ type ActorJwtSource struct {
 
 func (x *ActorJwtSource) Reset() {
 	*x = ActorJwtSource{}
-	mi := &file_pkg_portals_v1_egress_proto_msgTypes[9]
+	mi := &file_pkg_portals_v1_egress_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -735,7 +807,7 @@ func (x *ActorJwtSource) String() string {
 func (*ActorJwtSource) ProtoMessage() {}
 
 func (x *ActorJwtSource) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_egress_proto_msgTypes[9]
+	mi := &file_pkg_portals_v1_egress_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -748,7 +820,7 @@ func (x *ActorJwtSource) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActorJwtSource.ProtoReflect.Descriptor instead.
 func (*ActorJwtSource) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_egress_proto_rawDescGZIP(), []int{9}
+	return file_pkg_portals_v1_egress_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ActorJwtSource) GetAudiences() []string {
@@ -793,11 +865,16 @@ const file_pkg_portals_v1_egress_proto_rawDesc = "" +
 	"\x03all\x18\x01 \x01(\v2\x14.portals.v1.AllPortsR\x03all\x12\x18\n" +
 	"\anumbers\x18\x02 \x03(\x05R\anumbers\"\n" +
 	"\n" +
-	"\bAllPorts\"z\n" +
+	"\bAllPorts\"\xb6\x01\n" +
 	"\x0fHttpRuleEffects\x12E\n" +
 	"\x0freplace_headers\x18\x01 \x03(\v2\x1c.portals.v1.CredentialHeaderR\x0ereplaceHeaders\x12 \n" +
 	"\vbackend_url\x18\xe8\a \x01(\tR\n" +
-	"backendUrl\"\xa2\x01\n" +
+	"backendUrl\x12:\n" +
+	"\vset_headers\x18\xe9\a \x03(\v2\x18.portals.v1.StaticHeaderR\n" +
+	"setHeaders\"<\n" +
+	"\fStaticHeader\x12\x16\n" +
+	"\x06header\x18\x01 \x01(\tR\x06header\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value\"\xa2\x01\n" +
 	"\x10CredentialHeader\x12\x16\n" +
 	"\x06header\x18\x01 \x01(\tR\x06header\x12\x16\n" +
 	"\x06prefix\x18\x02 \x01(\tR\x06prefix\x12%\n" +
@@ -819,7 +896,7 @@ func file_pkg_portals_v1_egress_proto_rawDescGZIP() []byte {
 	return file_pkg_portals_v1_egress_proto_rawDescData
 }
 
-var file_pkg_portals_v1_egress_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_pkg_portals_v1_egress_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_pkg_portals_v1_egress_proto_goTypes = []any{
 	(*EgressPolicy)(nil),       // 0: portals.v1.EgressPolicy
 	(*EgressRule)(nil),         // 1: portals.v1.EgressRule
@@ -829,8 +906,9 @@ var file_pkg_portals_v1_egress_proto_goTypes = []any{
 	(*Ports)(nil),              // 5: portals.v1.Ports
 	(*AllPorts)(nil),           // 6: portals.v1.AllPorts
 	(*HttpRuleEffects)(nil),    // 7: portals.v1.HttpRuleEffects
-	(*CredentialHeader)(nil),   // 8: portals.v1.CredentialHeader
-	(*ActorJwtSource)(nil),     // 9: portals.v1.ActorJwtSource
+	(*StaticHeader)(nil),       // 8: portals.v1.StaticHeader
+	(*CredentialHeader)(nil),   // 9: portals.v1.CredentialHeader
+	(*ActorJwtSource)(nil),     // 10: portals.v1.ActorJwtSource
 }
 var file_pkg_portals_v1_egress_proto_depIdxs = []int32{
 	1,  // 0: portals.v1.EgressPolicy.rules:type_name -> portals.v1.EgressRule
@@ -843,13 +921,14 @@ var file_pkg_portals_v1_egress_proto_depIdxs = []int32{
 	7,  // 7: portals.v1.HttpsRule.effects:type_name -> portals.v1.HttpRuleEffects
 	5,  // 8: portals.v1.TlsPassthroughRule.ports:type_name -> portals.v1.Ports
 	6,  // 9: portals.v1.Ports.all:type_name -> portals.v1.AllPorts
-	8,  // 10: portals.v1.HttpRuleEffects.replace_headers:type_name -> portals.v1.CredentialHeader
-	9,  // 11: portals.v1.CredentialHeader.actor_jwt:type_name -> portals.v1.ActorJwtSource
-	12, // [12:12] is the sub-list for method output_type
-	12, // [12:12] is the sub-list for method input_type
-	12, // [12:12] is the sub-list for extension type_name
-	12, // [12:12] is the sub-list for extension extendee
-	0,  // [0:12] is the sub-list for field type_name
+	9,  // 10: portals.v1.HttpRuleEffects.replace_headers:type_name -> portals.v1.CredentialHeader
+	8,  // 11: portals.v1.HttpRuleEffects.set_headers:type_name -> portals.v1.StaticHeader
+	10, // 12: portals.v1.CredentialHeader.actor_jwt:type_name -> portals.v1.ActorJwtSource
+	13, // [13:13] is the sub-list for method output_type
+	13, // [13:13] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_pkg_portals_v1_egress_proto_init() }
@@ -863,7 +942,7 @@ func file_pkg_portals_v1_egress_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_portals_v1_egress_proto_rawDesc), len(file_pkg_portals_v1_egress_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   10,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
