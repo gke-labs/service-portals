@@ -1132,3 +1132,69 @@ func TestValidate_NilCases(t *testing.T) {
 		t.Fatalf("expected nil rule error, got %v", err)
 	}
 }
+
+func TestLoadPolicy_SetHeaders(t *testing.T) {
+	validJSON := `{"rules":[{"http":{"hostnames":["metadata.google.internal"],"effects":{` +
+		`"backendUrl":"http://meta.svc:8080",` +
+		`"setHeaders":[{"header":"X-GCP-Project","value":"proj-1"},{"header":"X-Empty","value":""}]}}}]}`
+	if _, err := LoadPolicy([]byte(validJSON)); err != nil {
+		t.Fatalf("valid set_headers rejected: %v", err)
+	}
+
+	const backend = "http://b.svc:80"
+	validate := func(eff *HttpRuleEffects) error {
+		return (&EgressPolicy{
+			Rules: []*EgressRule{{Http: &HttpRule{Hostnames: []string{"a.com"}, Effects: eff}}},
+		}).Validate()
+	}
+
+	var tooMany []*StaticHeader
+	for i := range 17 {
+		tooMany = append(tooMany, &StaticHeader{Header: fmt.Sprintf("X-H-%d", i), Value: "v"})
+	}
+
+	type rejectCase struct {
+		name    string
+		effects *HttpRuleEffects
+		wantErr string
+	}
+	rejected := []rejectCase{
+		{"without backend_url", &HttpRuleEffects{SetHeaders: []*StaticHeader{{Header: "X-A", Value: "1"}}}, "requires backend_url"},
+		{"with replace_headers but no backend_url", &HttpRuleEffects{
+			ReplaceHeaders: []*CredentialHeader{{Header: "Authorization", CredentialUri: "secret://tok"}},
+			SetHeaders:     []*StaticHeader{{Header: "X-A", Value: "1"}},
+		}, "requires backend_url"},
+		{"nil entry", &HttpRuleEffects{BackendUrl: backend, SetHeaders: []*StaticHeader{nil}}, "cannot be nil"},
+		{"empty header name", &HttpRuleEffects{BackendUrl: backend, SetHeaders: []*StaticHeader{{Header: "", Value: "1"}}}, "header is required"},
+		{"invalid header name", &HttpRuleEffects{BackendUrl: backend, SetHeaders: []*StaticHeader{{Header: "Bad Name", Value: "1"}}}, "invalid header name"},
+		{"CRLF in value", &HttpRuleEffects{BackendUrl: backend, SetHeaders: []*StaticHeader{{Header: "X-A", Value: "a\r\nb"}}}, "invalid header value"},
+		{"duplicate case-insensitive", &HttpRuleEffects{BackendUrl: backend, SetHeaders: []*StaticHeader{{Header: "X-A", Value: "1"}, {Header: "x-a", Value: "2"}}}, "duplicate header"},
+		{"conflicts with replace_headers", &HttpRuleEffects{
+			BackendUrl:     backend,
+			ReplaceHeaders: []*CredentialHeader{{Header: "X-Api-Key", CredentialUri: "secret://t"}},
+			SetHeaders:     []*StaticHeader{{Header: "x-api-key", Value: "x"}},
+		}, "conflicts with replace_headers"},
+		{"too many set_headers (17)", &HttpRuleEffects{BackendUrl: backend, SetHeaders: tooMany}, "at most 16 set_headers allowed"},
+	}
+
+	forbidden := []string{
+		"Authorization", "Connection", "Content-Length", "Cookie", "Host",
+		"Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection",
+		"TE", "Trailer", "Trailers", "Transfer-Encoding", "Upgrade", "X-Forwarded-For",
+	}
+	for _, h := range forbidden {
+		rejected = append(rejected, rejectCase{
+			name:    "forbidden " + h,
+			effects: &HttpRuleEffects{BackendUrl: backend, SetHeaders: []*StaticHeader{{Header: h, Value: "v"}}},
+			wantErr: "forbidden header",
+		})
+	}
+
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validate(tc.effects); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got err=%v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}

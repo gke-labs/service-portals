@@ -2537,7 +2537,8 @@ func TestEgressHandler_EvaluateQuery_SearchDomainExpansion(t *testing.T) {
 
 func TestEgressHandler_BackendURLForwarding(t *testing.T) {
 	t.Run("http rule forwards to http backend and applies header effects", func(t *testing.T) {
-		var receivedPath, receivedQuery, receivedHost, receivedAuth string
+		var receivedPath, receivedQuery, receivedHost, receivedAuth, receivedEmail string
+		var receivedProject []string
 		var backendCalls atomic.Int32
 		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			backendCalls.Add(1)
@@ -2545,6 +2546,8 @@ func TestEgressHandler_BackendURLForwarding(t *testing.T) {
 			receivedQuery = r.URL.RawQuery
 			receivedHost = r.Host
 			receivedAuth = r.Header.Get("Authorization")
+			receivedProject = r.Header.Values("X-Project-Id")
+			receivedEmail = r.Header.Get("X-Service-Account")
 			w.Header().Set("X-Cache", "HIT")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("from-http-backend"))
@@ -2581,6 +2584,10 @@ func TestEgressHandler_BackendURLForwarding(t *testing.T) {
 										CredentialUri: "secret://mirror-token",
 									},
 								},
+								SetHeaders: []*portalsv1.StaticHeader{
+									{Header: "X-Project-Id", Value: "sandbox-proj"},
+									{Header: "X-Service-Account", Value: "sa@sandbox-proj.iam.gserviceaccount.com"},
+								},
 							},
 						},
 					},
@@ -2601,6 +2608,8 @@ func TestEgressHandler_BackendURLForwarding(t *testing.T) {
 		req := httptest.NewRequest("GET", "http://deb.debian.org/debian/dists/stable/Release?arch=amd64", nil)
 		req.RemoteAddr = podIP + ":41000"
 		req.Header.Set("Authorization", "placeholder")
+		req.Header.Add("X-Project-Id", "spoofed")
+		req.Header.Set("Connection", "X-Project-Id")
 
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
@@ -2625,6 +2634,12 @@ func TestEgressHandler_BackendURLForwarding(t *testing.T) {
 		}
 		if receivedAuth != "Bearer real-mirror-secret" {
 			t.Errorf("Authorization = %q, want %q", receivedAuth, "Bearer real-mirror-secret")
+		}
+		if len(receivedProject) != 1 || receivedProject[0] != "sandbox-proj" {
+			t.Errorf("X-Project-Id = %v, want [sandbox-proj]", receivedProject)
+		}
+		if receivedEmail != "sa@sandbox-proj.iam.gserviceaccount.com" {
+			t.Errorf("X-Service-Account = %q, want sa@sandbox-proj.iam.gserviceaccount.com", receivedEmail)
 		}
 		if resp.Header.Get("X-Cache") != "HIT" {
 			t.Errorf("X-Cache = %q, want HIT", resp.Header.Get("X-Cache"))
