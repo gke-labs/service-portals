@@ -214,6 +214,26 @@ message HttpRuleEffects {
   // +k8s:optional
   // +k8s:customValidation # format
   string backend_url = 1000;
+
+  // Sets static request headers on requests forwarded to backend_url,
+  // overwriting any client-supplied values. Requires backend_url. Header names
+  // must be unique case-insensitively and must not be hop-by-hop, framing,
+  // X-Forwarded-For, or credential headers (Authorization, Cookie).
+  //
+  // +k8s:optional
+  // +k8s:maxItems=16
+  // +k8s:listType=map
+  // +k8s:listMapKey=header
+  repeated StaticHeader set_headers = 1001;
+}
+
+// StaticHeader sets a static request header on requests forwarded to backend_url.
+message StaticHeader {
+  // +k8s:required
+  string header = 1;
+
+  // +k8s:optional
+  string value = 2;
 }
 
 // CredentialHeader replaces the value of an HTTP request header with a
