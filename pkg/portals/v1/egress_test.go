@@ -233,6 +233,10 @@ func TestLoadPolicy_Accepted(t *testing.T) {
 				]
 			}`,
 		},
+		{
+			name: "http rule allows 169.254.169.254 when backendUrl is set",
+			json: `{"rules": [{"http": {"hostnames": ["169.254.169.254", "metadata.google.internal"], "effects": {"backendUrl": "http://metadata-proxy.service-portal-system.svc:8080"}}}]}`,
+		},
 	}
 
 	for _, tc := range tests {
@@ -410,6 +414,31 @@ func TestLoadPolicy_Rejected(t *testing.T) {
 			json: `{
 				"rules": [{"http": {"hostnames": ["192.0.2.1"]}}]
 			}`,
+			wantErr: "invalid hostname pattern",
+		},
+		{
+			name:    "other IP literal rejected even with backendUrl",
+			json:    `{"rules": [{"http": {"hostnames": ["192.0.2.1"], "effects": {"backendUrl": "http://backend.svc:8080"}}}]}`,
+			wantErr: "invalid hostname pattern",
+		},
+		{
+			name:    "169.254.169.254 on http without effects",
+			json:    `{"rules": [{"http": {"hostnames": ["169.254.169.254"]}}]}`,
+			wantErr: "requires effects.backend_url",
+		},
+		{
+			name:    "169.254.169.254 on http without backendUrl",
+			json:    `{"rules": [{"http": {"hostnames": ["169.254.169.254"], "effects": {"replaceHeaders": [{"header": "X-Foo", "credentialUri": "secret://tok"}]}}}]}`,
+			wantErr: "requires effects.backend_url",
+		},
+		{
+			name:    "169.254.169.254 rejected on https even with backendUrl",
+			json:    `{"rules": [{"https": {"hostnames": ["169.254.169.254"], "effects": {"backendUrl": "http://metadata-proxy.svc:8080"}}}]}`,
+			wantErr: "invalid hostname pattern",
+		},
+		{
+			name:    "169.254.169.254 rejected on tls_passthrough",
+			json:    `{"rules": [{"tlsPassthrough": {"hostnames": ["169.254.169.254"], "ports": {"numbers": [443]}}}]}`,
 			wantErr: "invalid hostname pattern",
 		},
 		{

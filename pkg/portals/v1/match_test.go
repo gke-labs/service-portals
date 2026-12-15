@@ -830,3 +830,67 @@ func TestCouldMatch(t *testing.T) {
 		})
 	}
 }
+
+func TestMatch_MetadataIP(t *testing.T) {
+	wildcardPolicy := &EgressPolicy{
+		Rules: []*EgressRule{
+			{Http: &HttpRule{Hostnames: []string{"*"}, Ports: &Ports{All: &AllPorts{}}}},
+			{Https: &HttpsRule{Hostnames: []string{"*"}, Ports: &Ports{All: &AllPorts{}}}},
+			{Http: &HttpRule{
+				Hostnames: []string{"*"},
+				Ports:     &Ports{Numbers: []int32{80}},
+				Effects:   &HttpRuleEffects{BackendUrl: "http://cache.svc:8080"},
+			}},
+		},
+	}
+	for _, host := range []string{"169.254.169.254", "169.254.169.254.", "169.254.169.254..", "::ffff:169.254.169.254", "[::ffff:169.254.169.254]", "192.0.2.1"} {
+		for _, proto := range []Protocol{ProtocolHTTP, ProtocolHTTPS} {
+			if got := wildcardPolicy.Match(proto, host, 80); got != nil {
+				t.Errorf("wildcard Match(%s, %q, 80) = %v; want nil", proto, host, got)
+			}
+			if wildcardPolicy.CouldMatch(proto, host) {
+				t.Errorf("wildcard CouldMatch(%s, %q) = true; want false", proto, host)
+			}
+		}
+	}
+
+	// Unvalidated HttpRule without backend_url must still refuse 169.254.169.254.
+	noBackend := &EgressPolicy{
+		Rules: []*EgressRule{{Http: &HttpRule{Hostnames: []string{"169.254.169.254"}}}},
+	}
+	if got := noBackend.Match(ProtocolHTTP, "169.254.169.254", 80); got != nil {
+		t.Errorf("Match without backend_url = %v; want nil", got)
+	}
+	if noBackend.CouldMatch(ProtocolHTTP, "169.254.169.254") {
+		t.Error("CouldMatch without backend_url = true; want false")
+	}
+
+	// Explicit HttpRule with backend_url matches HTTP:80 only.
+	metadataRule := &EgressRule{
+		Http: &HttpRule{
+			Hostnames: []string{"169.254.169.254"},
+			Effects:   &HttpRuleEffects{BackendUrl: "http://metadata-proxy.svc:8080"},
+		},
+	}
+	policy := &EgressPolicy{
+		Rules: []*EgressRule{
+			{Http: &HttpRule{Hostnames: []string{"*"}, Ports: &Ports{All: &AllPorts{}}}},
+			metadataRule,
+		},
+	}
+	if got := policy.Match(ProtocolHTTP, "169.254.169.254", 80); got != metadataRule {
+		t.Errorf("Match(HTTP, 169.254.169.254, 80) = %v; want metadataRule", got)
+	}
+	if !policy.CouldMatch(ProtocolHTTP, "169.254.169.254") {
+		t.Error("CouldMatch(HTTP, 169.254.169.254) = false; want true")
+	}
+	if got := policy.Match(ProtocolHTTP, "169.254.169.254", 8080); got != nil {
+		t.Errorf("Match(HTTP, 169.254.169.254, 8080) = %v; want nil", got)
+	}
+	if got := policy.Match(ProtocolHTTPS, "169.254.169.254", 443); got != nil {
+		t.Errorf("Match(HTTPS, 169.254.169.254, 443) = %v; want nil", got)
+	}
+	if policy.CouldMatch(ProtocolHTTPS, "169.254.169.254") {
+		t.Error("CouldMatch(HTTPS, 169.254.169.254) = true; want false")
+	}
+}
