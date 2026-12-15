@@ -23,10 +23,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gke-labs/service-portals/pkg/cache"
@@ -51,39 +54,61 @@ func NewOTelTransport(base http.RoundTripper) http.RoundTripper {
 }
 
 // NewUpstreamTransport creates an http.RoundTripper suitable for upstream requests.
-// If caDir is empty, it returns http.DefaultTransport without accessing the filesystem.
-// If caDir contains certificate files, the transport's TLSClientConfig.RootCAs is configured
-// with the host system roots plus those certificates.
-// An empty directory means no additional CAs were supplied (the state of an optional ConfigMap
-// volume when the ConfigMap is absent) and returns http.DefaultTransport.
-// Any non-hidden file that cannot be parsed as a certificate returns an error.
+// It always clones http.DefaultTransport with a net.Dialer.Control hook that refuses
+// link-local IPs (169.254.0.0/16, fe80::/10, link-local multicast, and IPv4-mapped
+// IPv6 forms) immediately before connect(2).
+// If caDir has non-hidden certificate files, they are appended to the system root pool.
 func NewUpstreamTransport(caDir string) (http.RoundTripper, error) {
-	if caDir == "" {
-		return http.DefaultTransport, nil
-	}
-
-	pool, err := loadUpstreamCertPool(caDir)
-	if err != nil {
-		return nil, err
-	}
-	if pool == nil {
-		return http.DefaultTransport, nil
-	}
-
 	baseTransport, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return nil, fmt.Errorf("http.DefaultTransport is not an *http.Transport: %T", http.DefaultTransport)
 	}
 
-	transport := baseTransport.Clone()
-	if transport.TLSClientConfig == nil {
-		transport.TLSClientConfig = &tls.Config{}
-	} else {
-		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+	var pool *x509.CertPool
+	if caDir != "" {
+		var err error
+		if pool, err = loadUpstreamCertPool(caDir); err != nil {
+			return nil, err
+		}
 	}
-	transport.TLSClientConfig.RootCAs = pool
 
+	transport := baseTransport.Clone()
+	// service-portal-agent runs with hostNetwork: true on cluster nodes, where
+	// link-local dials reach the node's cloud IMDS (169.254.169.254) and other
+	// host link-local services. Enforcing the check in net.Dialer.Control validates
+	// the exact resolved IP immediately before connect(2) (preventing DNS rebinding)
+	// while preserving net.Dialer's Happy Eyeballs and dial timeout budgeting.
+	transport.DialContext = (&net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   rejectLinkLocalControl,
+	}).DialContext
+
+	if pool != nil {
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{}
+		} else {
+			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+		}
+		transport.TLSClientConfig.RootCAs = pool
+	}
 	return transport, nil
+}
+
+func rejectLinkLocalControl(_ string, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return fmt.Errorf("dialing %q: invalid resolved address: %w", address, err)
+	}
+	if isLinkLocalIP(ap.Addr()) {
+		return fmt.Errorf("dialing %s: link-local address is not allowed", ap.Addr())
+	}
+	return nil
+}
+
+func isLinkLocalIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return !addr.IsValid() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast()
 }
 
 // loadUpstreamCertPool loads a certificate pool containing the host system's root certificates

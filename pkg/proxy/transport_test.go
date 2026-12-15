@@ -29,6 +29,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -162,28 +163,31 @@ func generateSignedCert(t *testing.T, caPEM []byte, caPriv *rsa.PrivateKey, host
 func TestNewUpstreamTransport(t *testing.T) {
 	ca1PEM, _ := generateTestCA(t, "Private Upstream CA 1")
 
-	t.Run("empty path returns default transport without error", func(t *testing.T) {
+	assertCloned := func(t *testing.T, tr http.RoundTripper) {
+		t.Helper()
+		if httpTr, ok := tr.(*http.Transport); !ok || tr == http.DefaultTransport || httpTr.DialContext == nil {
+			t.Fatalf("expected cloned *http.Transport with custom DialContext, got %T", tr)
+		}
+	}
+
+	t.Run("empty path returns cloned transport without error", func(t *testing.T) {
 		tr, err := NewUpstreamTransport("")
 		if err != nil {
 			t.Fatalf("expected nil error, got: %v", err)
 		}
-		if tr != http.DefaultTransport {
-			t.Errorf("expected http.DefaultTransport, got: %v", tr)
-		}
+		assertCloned(t, tr)
 	})
 
-	t.Run("empty directory returns default transport without error", func(t *testing.T) {
+	t.Run("empty directory returns cloned transport without error", func(t *testing.T) {
 		emptyDir := t.TempDir()
 		tr, err := NewUpstreamTransport(emptyDir)
 		if err != nil {
 			t.Fatalf("expected nil error, got: %v", err)
 		}
-		if tr != http.DefaultTransport {
-			t.Errorf("expected http.DefaultTransport, got: %v", tr)
-		}
+		assertCloned(t, tr)
 	})
 
-	t.Run("directory with hidden files only returns default transport without error", func(t *testing.T) {
+	t.Run("directory with hidden files only returns cloned transport without error", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "..data"), []byte("something"), 0644); err != nil {
 			t.Fatal(err)
@@ -195,9 +199,7 @@ func TestNewUpstreamTransport(t *testing.T) {
 		if err != nil {
 			t.Fatalf("expected nil error, got: %v", err)
 		}
-		if tr != http.DefaultTransport {
-			t.Errorf("expected http.DefaultTransport, got: %v", tr)
-		}
+		assertCloned(t, tr)
 	})
 
 	t.Run("non-existent directory returns error", func(t *testing.T) {
@@ -220,6 +222,65 @@ func TestNewUpstreamTransport(t *testing.T) {
 			t.Fatal("expected error for directory with invalid cert file, got nil")
 		}
 	})
+}
+
+func TestNewUpstreamTransport_LinkLocalBlocking(t *testing.T) {
+	for _, addr := range []string{
+		"169.254.169.254:80", "169.254.0.1:443", "[::ffff:169.254.169.254]:80",
+		"[fe80::1]:80", "[fe80::1%eth0]:80", "[febf::1]:443",
+		"224.0.0.1:80", "[::ffff:224.0.0.1]:80", "[ff02::1]:80",
+	} {
+		err := rejectLinkLocalControl("tcp", addr, nil)
+		if err == nil || !strings.Contains(err.Error(), "link-local") {
+			t.Errorf("rejectLinkLocalControl(%q) = %v, want link-local error", addr, err)
+		}
+	}
+
+	for _, addr := range []string{"", "not-an-ip:80", "169.254.169.254"} {
+		if err := rejectLinkLocalControl("tcp", addr, nil); err == nil {
+			t.Errorf("rejectLinkLocalControl(%q) = nil, want fail-closed parse error", addr)
+		}
+	}
+
+	for _, addr := range []string{
+		"1.1.1.1:443", "[2606:2800:220:1:248:1893:25c8:1946]:443",
+		"10.96.0.1:443", "172.16.0.1:8080", "192.168.1.1:80", "[fd00::1]:8080",
+		"127.0.0.1:8080", "[::1]:8080", "[::ffff:127.0.0.1]:8080",
+	} {
+		if err := rejectLinkLocalControl("tcp", addr, nil); err != nil {
+			t.Errorf("rejectLinkLocalControl(%q) = %v, want nil", addr, err)
+		}
+	}
+
+	// End-to-end: NewUpstreamTransport("") blocks IMDS/link-local and allows loopback.
+	tr, err := NewUpstreamTransport("")
+	if err != nil {
+		t.Fatalf("NewUpstreamTransport(\"\") failed: %v", err)
+	}
+	client := &http.Client{Transport: tr}
+	for _, rawURL := range []string{
+		"http://169.254.169.254/computeMetadata/v1/",
+		"http://[::ffff:169.254.169.254]/computeMetadata/v1/",
+	} {
+		if resp, err := client.Get(rawURL); err == nil {
+			_ = resp.Body.Close()
+			t.Fatalf("GET %s succeeded, want link-local error", rawURL)
+		} else if !strings.Contains(err.Error(), "link-local") {
+			t.Fatalf("GET %s error = %v, want 'link-local'", rawURL, err)
+		}
+	}
+	if resp, err := client.Get("http://[fe80::1]/"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("GET http://[fe80::1]/ succeeded, want error")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("GET loopback %s failed: %v", srv.URL, err)
+	}
+	_ = resp.Body.Close()
 }
 
 func TestNewUpstreamTransport_TLSVerification(t *testing.T) {
