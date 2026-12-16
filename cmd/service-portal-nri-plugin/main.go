@@ -149,7 +149,8 @@ func getRuntimeClass(pod *api.PodSandbox) string {
 
 func isSupportedRuntime(runtimeClass string) bool {
 	switch strings.ToLower(strings.TrimSpace(runtimeClass)) {
-	case "", "runc", "gvisor", "runsc", "kata", "kata-qemu", "kata-clh", "kata-fc", "kata-containers":
+	case "", "runc", "gvisor", "runsc", "kata", "kata-qemu", "kata-clh", "kata-fc", "kata-containers",
+		"kata-qemu-runtime-rs", "kata-clh-runtime-rs", "kata-dragonball":
 		return true
 	default:
 		return false
