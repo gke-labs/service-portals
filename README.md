@@ -177,6 +177,7 @@ The proxy intercepts the request, rewrites the destination to `https://generativ
 - **[Configuration Reference](docs/configuration.md)**: `PortalRule` specification, environment variables, flags, caching, and fallback behavior.
 - **[Deployment Modes](docs/deployment-modes.md)**: Recommended Transparent Sidecar mode and overview of legacy/experimental modes.
 - **[Sidecar Deployment Guide](docs/sidecar-container.md)**: Detailed step-by-step walkthrough and Kubernetes manifest for transparent sidecar pods.
+- **[DinD / BuildKit CA Injection](docs/dind-ca-injection.md)**: Injecting the Service Portal CA into nested Docker-in-Docker and BuildKit containers without polluting image layers.
 - **[OpenTelemetry Instrumentation](docs/opentelemetry.md)**: Guide to configuring distributed tracing with OpenTelemetry.
 - **[Contributing](docs/contributing.md)**: Information about submitting contributions and signing the CLA.
 - **[Agent Guide](AGENTS.md)**: Codebase map and guidance for automated coding agents.

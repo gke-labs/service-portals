@@ -285,3 +285,5 @@ update-ca-certificates
 ```
 
 Alternatively, mount the `ca-cert` volume directly to the system certificate location or bundle if your workload image supports it.
+
+If the pod runs Docker-in-Docker (DinD) or BuildKit builds where nested containers must also trust the Service Portal CA, see [DinD / BuildKit CA Injection](dind-ca-injection.md) (including the security caveat for privileged `dind` containers in sidecar mode).
