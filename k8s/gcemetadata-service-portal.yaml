@@ -1,0 +1,88 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Reference manifest for the in-cluster synthetic GCE metadata portal.
+# Reachable at http://gcemetadata-service-portal.service-portal-system.svc.cluster.local:8080.
+# `ap deploy` builds and sets the placeholder image automatically; plain `kubectl apply`
+# users must point `image` at a published image.
+
+# Also declared in k8s/controller.yaml and k8s/node-agent.yaml; the privileged label is needed by the node agent.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: service-portal-system
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gcemetadata-service-portal
+  namespace: service-portal-system
+  labels:
+    app: gcemetadata-service-portal
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gcemetadata-service-portal
+  template:
+    metadata:
+      labels:
+        app: gcemetadata-service-portal
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: gcemetadata-service-portal
+        image: gcemetadata-service-portal:latest
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        ports:
+        - name: http
+          containerPort: 8080
+          protocol: TCP
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+        args:
+        - "--listen-addr=:8080"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gcemetadata-service-portal
+  namespace: service-portal-system
+  labels:
+    app: gcemetadata-service-portal
+spec:
+  selector:
+    app: gcemetadata-service-portal
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+    protocol: TCP
