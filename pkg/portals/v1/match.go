@@ -15,6 +15,7 @@
 package portalsv1
 
 import (
+	"net/netip"
 	"strings"
 )
 
@@ -99,6 +100,9 @@ func (p *EgressPolicy) CouldMatch(protocol Protocol, hostname string) bool {
 		if !ok || ruleProto != protocol {
 			continue
 		}
+		if hostname == metadataServerIP && !canMatchMetadataIP(rule) {
+			continue
+		}
 		if _, matches := matchHostnames(hostnames, hostname); matches {
 			return true
 		}
@@ -109,6 +113,9 @@ func (p *EgressPolicy) CouldMatch(protocol Protocol, hostname string) bool {
 func matchRule(rule *EgressRule, hostname string, port int32) (Protocol, int, int, bool) {
 	ruleProto, hostnames, ports, defaultPort, ok := ruleTarget(rule)
 	if !ok {
+		return "", 0, 0, false
+	}
+	if hostname == metadataServerIP && !canMatchMetadataIP(rule) {
 		return "", 0, 0, false
 	}
 
@@ -123,6 +130,13 @@ func matchRule(rule *EgressRule, hostname string, port int32) (Protocol, int, in
 	}
 
 	return ruleProto, hostRank, portRank, true
+}
+
+// canMatchMetadataIP enforces defense in depth so that even for an unvalidated
+// EgressPolicy, 169.254.169.254 fails closed unless matched by a cleartext
+// HttpRule with effects.backend_url set.
+func canMatchMetadataIP(rule *EgressRule) bool {
+	return rule.Http != nil && rule.Http.Effects != nil && rule.Http.Effects.BackendUrl != ""
 }
 
 func ruleTarget(rule *EgressRule) (Protocol, []string, *Ports, int32, bool) {
@@ -170,11 +184,30 @@ func matchHostnames(patterns []string, hostname string) (int, bool) {
 	return bestRank, bestRank > 0
 }
 
+func isIPLiteral(hostname string) bool {
+	h := hostname
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	_, err := netip.ParseAddr(h)
+	return err == nil
+}
+
 func matchPattern(pat, hostname string) int {
 	if pat == "*" {
+		// Wildcards match DNS names only, never IP literals (including 169.254.169.254).
+		// Match and CouldMatch strip a single trailing dot, so a remaining trailing dot
+		// indicates malformed multi-dot input (such as "169.254.169.254..") that would
+		// otherwise bypass netip.ParseAddr.
+		if strings.HasSuffix(hostname, ".") || isIPLiteral(hostname) {
+			return 0
+		}
 		return hostRankUniversal
 	}
 	if suffix, ok := strings.CutPrefix(pat, "*."); ok {
+		if isIPLiteral(hostname) {
+			return 0
+		}
 		prefix, matched := strings.CutSuffix(hostname, "."+suffix)
 		if matched && prefix != "" && !strings.Contains(prefix, ".") {
 			return hostRankWildcard

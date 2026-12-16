@@ -2901,6 +2901,71 @@ func TestEgressHandler_BackendURLForwarding(t *testing.T) {
 			t.Errorf("calls exact=%d wildcard=%d, want 1 and 1", exactCalls.Load(), wildcardCalls.Load())
 		}
 	})
+
+	t.Run("169.254.169.254 routes to backend_url when matched and denies otherwise", func(t *testing.T) {
+		var receivedHost, receivedPath, receivedFlavor string
+		var backendCalls atomic.Int32
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			backendCalls.Add(1)
+			receivedHost, receivedPath, receivedFlavor = r.Host, r.URL.Path, r.Header.Get("Metadata-Flavor")
+			_, _ = w.Write([]byte(`{"access_token":"synthetic"}`))
+		}))
+		defer backend.Close()
+
+		pm, store := newTestEnv(t)
+		allowedIP, deniedIP := "10.244.9.10", "10.244.9.11"
+		pm.AddOrUpdatePod(&PodInfo{UID: "pod-imds-allow", IPs: []string{allowedIP}})
+		pm.AddOrUpdatePod(&PodInfo{UID: "pod-imds-wildcard", IPs: []string{deniedIP}})
+
+		bind := func(uid string, rule *portalsv1.EgressRule) {
+			t.Helper()
+			if _, err := store.Bind(t.Context(), &portalsv1.PodPolicy{
+				PodUid: uid,
+				Policy: &portalsv1.EgressPolicy{
+					Rules: []*portalsv1.EgressRule{rule},
+				},
+			}); err != nil {
+				t.Fatalf("Bind %s failed: %v", uid, err)
+			}
+		}
+		bind("pod-imds-allow", &portalsv1.EgressRule{
+			Http: &portalsv1.HttpRule{
+				Hostnames: []string{"169.254.169.254"},
+				Effects:   &portalsv1.HttpRuleEffects{BackendUrl: backend.URL},
+			},
+		})
+		bind("pod-imds-wildcard", &portalsv1.EgressRule{
+			Http: &portalsv1.HttpRule{
+				Hostnames: []string{"*"},
+				Ports:     &portalsv1.Ports{All: &portalsv1.AllPorts{}},
+			},
+		})
+
+		handler := NewEgressHandler(pm, store, nil, nil)
+
+		req := httptest.NewRequest("GET", "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token", nil)
+		req.RemoteAddr = allowedIP + ":44001"
+		req.Header.Set("Metadata-Flavor", "Google")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Result().StatusCode != http.StatusOK || w.Body.String() != `{"access_token":"synthetic"}` {
+			t.Fatalf("allowed IMDS request got status=%d body=%q", w.Result().StatusCode, w.Body.String())
+		}
+		if receivedHost != "169.254.169.254" || receivedPath != "/computeMetadata/v1/instance/service-accounts/default/token" || receivedFlavor != "Google" {
+			t.Errorf("backend received host=%q path=%q flavor=%q", receivedHost, receivedPath, receivedFlavor)
+		}
+
+		deniedReq := httptest.NewRequest("GET", "http://169.254.169.254/computeMetadata/v1/", nil)
+		deniedReq.RemoteAddr = deniedIP + ":44002"
+		wDenied := httptest.NewRecorder()
+		handler.ServeHTTP(wDenied, deniedReq)
+		if wDenied.Result().StatusCode != http.StatusForbidden {
+			t.Fatalf("wildcard pod IMDS request got status=%d, want 403", wDenied.Result().StatusCode)
+		}
+		if backendCalls.Load() != 1 {
+			t.Errorf("backend calls = %d, want 1", backendCalls.Load())
+		}
+	})
 }
 
 func TestEgressHandler_HTTPSUpgradeWithReplaceHeaders(t *testing.T) {

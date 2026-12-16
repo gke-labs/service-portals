@@ -25,6 +25,13 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
+// metadataServerIP is the link-local cloud instance metadata service (IMDS) IP.
+// It is the only IP literal accepted in rule hostnames, and only on cleartext
+// http rules with effects.backend_url set, so egress policies can transparently
+// intercept IMDS requests and route them to a synthetic metadata backend without
+// ever permitting direct passthrough to the node's real IMDS.
+const metadataServerIP = "169.254.169.254"
+
 // LoadPolicy parses protojson-encoded egress policy data and validates it.
 func LoadPolicy(data []byte) (*EgressPolicy, error) {
 	policy := &EgressPolicy{}
@@ -113,7 +120,8 @@ func (p *EgressPolicy) Validate() error {
 			continue
 		}
 
-		validHostnames := validateHostnames(i, info.member, info.hostnames, &errs)
+		hasBackendURL := info.effects != nil && info.effects.BackendUrl != ""
+		validHostnames := validateHostnames(i, info.member, info.hostnames, hasBackendURL, &errs)
 		effectivePorts := validatePorts(i, info.member, info.ports, &errs)
 		if info.effects != nil {
 			validateEffects(i, info.member, info.effects, &errs)
@@ -138,7 +146,7 @@ func (p *EgressPolicy) Validate() error {
 	return errors.Join(errs...)
 }
 
-func validateHostnames(i int, member string, patterns []string, errs *[]error) []string {
+func validateHostnames(i int, member string, patterns []string, hasBackendURL bool, errs *[]error) []string {
 	if len(patterns) == 0 {
 		*errs = append(*errs, fmt.Errorf("rules[%d].%s.hostnames: cannot be empty", i, member))
 		return nil
@@ -156,7 +164,18 @@ func validateHostnames(i int, member string, patterns []string, errs *[]error) [
 		} else {
 			seen[raw] = struct{}{}
 		}
-		if !isValidHostnamePattern(raw) {
+		if raw == metadataServerIP {
+			// Only cleartext http rules with an explicit backend_url may match
+			// 169.254.169.254, ensuring metadata traffic is always routed to a
+			// synthetic backend and never passed through to the node's real IMDS.
+			if member != "http" {
+				*errs = append(*errs, fmt.Errorf("rules[%d].%s.hostnames: invalid hostname pattern %q", i, member, raw))
+				ok = false
+			} else if !hasBackendURL {
+				*errs = append(*errs, fmt.Errorf("rules[%d].%s.hostnames: %q requires effects.backend_url", i, member, raw))
+				ok = false
+			}
+		} else if !isValidHostnamePattern(raw) {
 			*errs = append(*errs, fmt.Errorf("rules[%d].%s.hostnames: invalid hostname pattern %q", i, member, raw))
 			ok = false
 		}
