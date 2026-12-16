@@ -960,3 +960,93 @@ func TestBackendURL(t *testing.T) {
 		}
 	})
 }
+
+func TestApplyEffects_SetHeaders(t *testing.T) {
+	t.Run("sets headers, overwrites spoofed values, and scrubs Connection", func(t *testing.T) {
+		rule := &EgressRule{
+			Http: &HttpRule{
+				Hostnames: []string{"metadata.google.internal"},
+				Effects: &HttpRuleEffects{
+					BackendUrl: "http://meta.svc:8080",
+					SetHeaders: []*StaticHeader{
+						{Header: "X-Project-Id", Value: "real-proj"},
+						{Header: "X-SA-Email", Value: "sa@real-proj.iam.gserviceaccount.com"},
+					},
+				},
+			},
+		}
+
+		headers := http.Header{
+			"X-Project-Id": []string{"spoofed-1", "spoofed-2"},
+			"x-project-id": []string{"spoofed-lower"},
+			"Connection":   []string{"X-Project-Id, Upgrade"},
+		}
+		if err := rule.ApplyEffects(headers, nil); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if vals := headers.Values("X-Project-Id"); len(vals) != 1 || vals[0] != "real-proj" {
+			t.Errorf("X-Project-Id = %v, want [real-proj]", vals)
+		}
+		if _, leaked := headers["x-project-id"]; leaked {
+			t.Errorf("non-canonical client key leaked: %v", headers["x-project-id"])
+		}
+		if got := headers.Get("X-SA-Email"); got != "sa@real-proj.iam.gserviceaccount.com" {
+			t.Errorf("X-SA-Email = %q, want sa@real-proj.iam.gserviceaccount.com", got)
+		}
+		if got := headers.Get("Connection"); got != "Upgrade" {
+			t.Errorf("Connection = %q, want Upgrade", got)
+		}
+	})
+
+	t.Run("nil headers fails closed when set_headers configured", func(t *testing.T) {
+		rule := &EgressRule{
+			Http: &HttpRule{
+				Hostnames: []string{"a.com"},
+				Effects: &HttpRuleEffects{
+					BackendUrl: "http://meta.svc:8080",
+					SetHeaders: []*StaticHeader{{Header: "X-Project-Id", Value: "proj"}},
+				},
+			},
+		}
+		if err := rule.ApplyEffects(nil, nil); err == nil {
+			t.Fatal("expected error for nil headers with set_headers, got nil")
+		}
+	})
+
+	t.Run("unvalidated effects fail closed atomically without leaking raw values", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			effects *HttpRuleEffects
+		}{
+			{
+				name:    "missing backend_url",
+				effects: &HttpRuleEffects{SetHeaders: []*StaticHeader{{Header: "X-A", Value: "1"}}},
+			},
+			{
+				name: "CRLF in value",
+				effects: &HttpRuleEffects{
+					BackendUrl: "http://meta.svc:8080",
+					SetHeaders: []*StaticHeader{{Header: "X-Project-Id", Value: "bad\r\ninjected-value"}},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := http.Header{"X-Keep": []string{"orig"}}
+				rule := &EgressRule{Http: &HttpRule{Hostnames: []string{"a.com"}, Effects: tc.effects}}
+				err := rule.ApplyEffects(h, nil)
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if strings.Contains(err.Error(), "injected-value") || strings.ContainsAny(err.Error(), "\r\n") {
+					t.Errorf("error leaked raw header value: %q", err.Error())
+				}
+				if got := h.Get("X-Keep"); got != "orig" || len(h) != 1 {
+					t.Errorf("headers mutated on error: %v", h)
+				}
+			})
+		}
+	})
+}

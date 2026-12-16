@@ -279,7 +279,7 @@ func validatePorts(i int, member string, ports *Ports, errs *[]error) []portKey 
 }
 
 func validateEffects(i int, member string, effects *HttpRuleEffects, errs *[]error) {
-	if len(effects.ReplaceHeaders) == 0 && effects.BackendUrl == "" {
+	if len(effects.ReplaceHeaders) == 0 && effects.BackendUrl == "" && len(effects.SetHeaders) == 0 {
 		*errs = append(*errs, fmt.Errorf("rules[%d].%s.effects: at least one of replace_headers or backend_url is required", i, member))
 		return
 	}
@@ -322,6 +322,63 @@ func validateEffects(i int, member string, effects *HttpRuleEffects, errs *[]err
 			*errs = append(*errs, fmt.Errorf("rules[%d].%s.effects.replace_headers[%d].credential_uri: %w", i, member, j, err))
 		}
 	}
+	_, setErrs := validateSetHeaders(fmt.Sprintf("rules[%d].%s.effects.set_headers", i, member), effects, seen)
+	*errs = append(*errs, setErrs...)
+}
+
+// validateSetHeaders checks static backend headers. Requiring backend_url
+// ensures static per-pod context headers are never sent to arbitrary external
+// upstreams. If replaceSeen is nil, it is built from effects.ReplaceHeaders.
+func validateSetHeaders(prefix string, effects *HttpRuleEffects, replaceSeen map[string]struct{}) (map[string]struct{}, []error) {
+	if len(effects.SetHeaders) == 0 {
+		return nil, nil
+	}
+	if replaceSeen == nil && len(effects.ReplaceHeaders) > 0 {
+		replaceSeen = make(map[string]struct{}, len(effects.ReplaceHeaders))
+		for _, rh := range effects.ReplaceHeaders {
+			if rh != nil && rh.Header != "" {
+				replaceSeen[strings.ToLower(rh.Header)] = struct{}{}
+			}
+		}
+	}
+
+	var errs []error
+	if effects.BackendUrl == "" {
+		errs = append(errs, fmt.Errorf("%s: requires backend_url", prefix))
+	}
+	if len(effects.SetHeaders) > 16 {
+		errs = append(errs, fmt.Errorf("%s: at most 16 set_headers allowed, got %d", prefix, len(effects.SetHeaders)))
+	}
+
+	seen := make(map[string]struct{}, len(effects.SetHeaders))
+	for j, sh := range effects.SetHeaders {
+		if sh == nil {
+			errs = append(errs, fmt.Errorf("%s[%d]: static header cannot be nil", prefix, j))
+			continue
+		}
+		switch {
+		case sh.Header == "":
+			errs = append(errs, fmt.Errorf("%s[%d].header: header is required", prefix, j))
+		case !isValidHeaderName(sh.Header):
+			errs = append(errs, fmt.Errorf("%s[%d].header: invalid header name %q", prefix, j, sh.Header))
+		case isForbiddenStaticHeader(sh.Header):
+			errs = append(errs, fmt.Errorf("%s[%d].header: forbidden header %q", prefix, j, sh.Header))
+		}
+		if norm := strings.ToLower(sh.Header); norm != "" {
+			if _, exists := seen[norm]; exists {
+				errs = append(errs, fmt.Errorf("%s[%d].header: duplicate header %q", prefix, j, sh.Header))
+			} else {
+				seen[norm] = struct{}{}
+			}
+			if _, exists := replaceSeen[norm]; exists {
+				errs = append(errs, fmt.Errorf("%s[%d].header: header %q conflicts with replace_headers", prefix, j, sh.Header))
+			}
+		}
+		if !isValidHeaderValue(sh.Value) {
+			errs = append(errs, fmt.Errorf("%s[%d].value: invalid header value for %q", prefix, j, sh.Header))
+		}
+	}
+	return seen, errs
 }
 
 func parseBackendURL(raw string) (*url.URL, error) {
@@ -401,6 +458,26 @@ func isValidHeaderName(v string) bool {
 		}
 	}
 	return true
+}
+
+// isForbiddenStaticHeader rejects headers that must not be set via static
+// policy effects:
+//   - Hop-by-hop and framing headers (Host, Content-Length, Transfer-Encoding,
+//     Connection, Upgrade, Keep-Alive, TE, Trailer, Trailers, Proxy-*) would
+//     corrupt HTTP framing or be stripped by proxy.Forward.
+//   - X-Forwarded-For is unconditionally deleted by proxy.Forward after
+//     ApplyEffects, so allowing it here would silently drop the header.
+//   - Authorization and Cookie carry credentials; EgressPolicy is stored and
+//     returned in plaintext, so credentials belong in replace_headers backed
+//     by SecretBytes.
+func isForbiddenStaticHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "authorization", "connection", "content-length", "cookie", "host",
+		"keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
+		"te", "trailer", "trailers", "transfer-encoding", "upgrade", "x-forwarded-for":
+		return true
+	}
+	return false
 }
 
 func isValidHeaderValue(v string) bool {
