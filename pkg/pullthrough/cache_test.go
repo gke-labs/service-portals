@@ -141,17 +141,19 @@ func TestHasAuth(t *testing.T) {
 
 func TestCopyHeaders(t *testing.T) {
 	src := http.Header{
-		"Connection":          {"keep-alive, X-Hop-Custom"},
-		"Keep-Alive":          {"timeout=5"},
-		"Proxy-Authenticate":  {"Basic"},
-		"Proxy-Authorization": {"Basic abc"},
-		"Te":                  {"trailers"},
-		"Trailer":             {"X-Checksum"},
-		"Transfer-Encoding":   {"chunked"},
-		"Upgrade":             {"websocket"},
-		"X-Hop-Custom":        {"drop-me"},
-		"X-Keep":              {"v1", "v2"},
-		"Content-Type":        {"application/octet-stream"},
+		"Connection":             {"keep-alive, X-Hop-Custom"},
+		"Keep-Alive":             {"timeout=5"},
+		"Proxy-Authenticate":     {"Basic"},
+		"Proxy-Authorization":    {"Basic abc"},
+		"Te":                     {"trailers"},
+		"Trailer":                {"X-Checksum"},
+		"Transfer-Encoding":      {"chunked"},
+		"Upgrade":                {"websocket"},
+		"X-Hop-Custom":           {"drop-me"},
+		"X-Service-Portal-Cache": {"hit-l1"},
+		"x-service-portal-extra": {"spoof"},
+		"X-Keep":                 {"v1", "v2"},
+		"Content-Type":           {"application/octet-stream"},
 	}
 	dst := make(http.Header)
 	CopyHeaders(dst, nil)
@@ -160,6 +162,7 @@ func TestCopyHeaders(t *testing.T) {
 	for _, dropped := range []string{
 		"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization",
 		"Te", "Trailer", "Transfer-Encoding", "Upgrade", "X-Hop-Custom",
+		"X-Service-Portal-Cache", "X-Service-Portal-Extra",
 	} {
 		if got := dst.Values(dropped); len(got) != 0 {
 			t.Errorf("CopyHeaders preserved hop-by-hop %s=%v", dropped, got)
@@ -197,6 +200,8 @@ func TestProxyDirect(t *testing.T) {
 			w.Header().Set("Connection", "X-Resp-Hop")
 			w.Header().Set("X-Resp-Hop", "drop")
 			w.Header().Set("X-Keep", "kept")
+			w.Header().Set("X-Service-Portal-Cache", "hit-l1")
+			w.Header().Set("X-Service-Portal-Spoof", "evil")
 			_, _ = w.Write([]byte("hello"))
 		case "/post":
 			seenContentLength = r.ContentLength
@@ -240,7 +245,8 @@ func TestProxyDirect(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodHead, "http://example.com/ok", nil)
 		ProxyDirect(rec, req, client, originSrv.URL+"/ok", true)
-		if rec.Code != http.StatusOK || rec.Body.Len() != 0 || rec.Header().Get("X-Keep") != "kept" || rec.Header().Get("X-Resp-Hop") != "" {
+		if rec.Code != http.StatusOK || rec.Body.Len() != 0 || rec.Header().Get("X-Keep") != "kept" || rec.Header().Get("X-Resp-Hop") != "" ||
+			rec.Header().Get(CacheHeader) != CacheBypass || rec.Header().Get("X-Service-Portal-Spoof") != "" {
 			t.Fatalf("HEAD: code=%d body=%q headers=%v", rec.Code, rec.Body.String(), rec.Header())
 		}
 	})

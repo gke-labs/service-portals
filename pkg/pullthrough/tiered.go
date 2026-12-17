@@ -58,7 +58,7 @@ type tieredStore struct {
 	l1        *diskcache.Cache
 	l1Store   Store
 	l2        RemoteStore
-	backfills Singleflight[struct{}]
+	backfills Singleflight[bool]
 }
 
 func (s *tieredStore) Open(ctx context.Context, key string, metaOut any) (*Entry, error) {
@@ -67,15 +67,25 @@ func (s *tieredStore) Open(ctx context.Context, key string, metaOut any) (*Entry
 	}
 	e, err := s.l1Store.Open(ctx, key, metaOut)
 	if err == nil {
+		e.cacheStatus = cacheHitL1
 		return e, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if err := s.backfill(ctx, key); err != nil {
+	fromL2, err := s.backfill(ctx, key)
+	if err != nil {
 		return nil, err
 	}
-	return s.l1Store.Open(ctx, key, metaOut)
+	e, err = s.l1Store.Open(ctx, key, metaOut)
+	if err == nil {
+		if fromL2 {
+			e.cacheStatus = cacheHitL2
+		} else {
+			e.cacheStatus = cacheHitL1
+		}
+	}
+	return e, err
 }
 
 func (s *tieredStore) Stat(ctx context.Context, key string, metaOut any) (Entry, error) {
@@ -83,7 +93,7 @@ func (s *tieredStore) Stat(ctx context.Context, key string, metaOut any) (Entry,
 	if err != nil {
 		return Entry{}, err
 	}
-	return Entry{Size: e.Size, ModTime: e.ModTime}, e.Body.Close()
+	return Entry{Size: e.Size, ModTime: e.ModTime, cacheStatus: e.cacheStatus}, e.Body.Close()
 }
 
 func (s *tieredStore) Write(ctx context.Context, key string, meta any, body io.Reader, expectedBodySize int64, modTime time.Time) error {
@@ -112,23 +122,23 @@ func (s *tieredStore) Write(ctx context.Context, key string, meta any, body io.R
 	return nil
 }
 
-func (s *tieredStore) backfill(ctx context.Context, key string) error {
-	_, err := s.backfills.Do(ctx, key, func(fetchCtx context.Context) (struct{}, error) {
+func (s *tieredStore) backfill(ctx context.Context, key string) (bool, error) {
+	return s.backfills.Do(ctx, key, func(fetchCtx context.Context) (bool, error) {
 		if _, err := s.l1.Stat(key); err == nil {
-			return struct{}{}, nil
+			return false, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return struct{}{}, err
+			return false, err
 		}
 		obj, err := s.l2.Open(fetchCtx, key)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				klog.FromContext(fetchCtx).Error(err, "reading entry from L2 cache")
 			}
-			return struct{}{}, os.ErrNotExist
+			return false, os.ErrNotExist
 		}
 		if obj == nil || obj.Body == nil {
 			klog.FromContext(fetchCtx).Error(errors.New("L2 returned nil object body"), "reading entry from L2 cache")
-			return struct{}{}, os.ErrNotExist
+			return false, os.ErrNotExist
 		}
 		defer func() {
 			if err := obj.Body.Close(); err != nil {
@@ -137,9 +147,8 @@ func (s *tieredStore) backfill(ctx context.Context, key string) error {
 		}()
 		if err := s.l1.Write(key, obj.Body, obj.Size, obj.ModTime); err != nil {
 			klog.FromContext(fetchCtx).Error(err, "backfilling L1 cache from L2")
-			return struct{}{}, os.ErrNotExist
+			return false, os.ErrNotExist
 		}
-		return struct{}{}, nil
+		return true, nil
 	})
-	return err
 }

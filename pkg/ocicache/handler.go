@@ -209,6 +209,7 @@ func (h *Handler) serveAllowed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pullthrough.CopyHeaders(w.Header(), res.header)
+	w.Header().Set(pullthrough.CacheHeader, pullthrough.CacheBypass)
 	w.WriteHeader(res.status)
 	if _, err := w.Write(res.body); err != nil {
 		klog.FromContext(r.Context()).Error(err, "writing upstream error response")
@@ -242,6 +243,9 @@ func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key string
 	}
 	if !ignoreTTL && !h.isFresh(entry.ModTime, kind) {
 		return false
+	}
+	if ignoreTTL {
+		w.Header().Set(pullthrough.CacheHeader, pullthrough.CacheMiss)
 	}
 	pullthrough.ServeEntry(w, r, meta, entry)
 	return true

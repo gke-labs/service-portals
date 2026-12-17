@@ -678,3 +678,77 @@ func TestFetcherSingleFetchPassthrough(t *testing.T) {
 		}
 	})
 }
+
+func TestFetcherCacheHeader(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Service-Portal-Cache", "spoofed")
+		w.Header().Set("X-Service-Portal-Extra", "untrusted")
+		if r.URL.Path == "/nostore" {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		_, _ = w.Write([]byte("payload"))
+	}))
+	defer upstream.Close()
+
+	serve := func(t *testing.T, f *Fetcher, method, key, path, wantCache string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		f.Serve(rec, httptest.NewRequest(method, "http://example.com"+path, nil), key, upstream.URL+path)
+		if rec.Code != http.StatusOK || rec.Header().Get(CacheHeader) != wantCache || rec.Header().Get("X-Service-Portal-Extra") != "" {
+			t.Fatalf("%s %s: code=%d cache=%q extra=%q, want 200/%q/empty",
+				method, path, rec.Code, rec.Header().Get(CacheHeader), rec.Header().Get("X-Service-Portal-Extra"), wantCache)
+		}
+	}
+
+	t.Run("single-tier store outcomes and metadata sanitization", func(t *testing.T) {
+		store := newTestStore(t, 1<<20)
+		f := &Fetcher{Store: store, Client: newTestClient(t)}
+
+		serve(t, f, http.MethodGet, "k1", "/obj", CacheMiss)
+		serve(t, f, http.MethodGet, "k1", "/obj", cacheHit)
+		serve(t, f, http.MethodHead, "k1", "/obj", cacheHit)
+		serve(t, f, http.MethodHead, "k-head-miss", "/obj", CacheBypass)
+		serve(t, f, http.MethodGet, "k-nostore", "/nostore", CacheBypass)
+		serve(t, f, http.MethodPost, "k1", "/obj", CacheBypass)
+
+		var stored Meta
+		if _, err := store.Stat(t.Context(), "k1", &stored); err != nil {
+			t.Fatalf("Stat stored meta: %v", err)
+		}
+		for k := range stored.Headers {
+			if strings.HasPrefix(http.CanonicalHeaderKey(k), portalHeaderPrefix) {
+				t.Fatalf("persisted portal header %q in cached Meta.Headers: %v", k, stored.Headers)
+			}
+		}
+	})
+
+	t.Run("tiered store distinguishes miss, hit-l1, and hit-l2", func(t *testing.T) {
+		l2 := newMemRemoteStore()
+		s1, err := NewTieredStore(newTestDiskCache(t, 1<<20), l2)
+		if err != nil {
+			t.Fatalf("NewTieredStore s1: %v", err)
+		}
+		f1 := &Fetcher{Store: s1, Client: newTestClient(t)}
+		serve(t, f1, http.MethodGet, "k-tiered", "/obj", CacheMiss)
+		serve(t, f1, http.MethodGet, "k-tiered", "/obj", cacheHitL1)
+		serve(t, f1, http.MethodHead, "k-tiered", "/obj", cacheHitL1)
+
+		// Cold L1 sharing L2 backfills on GET (hit-l2) and serves subsequent reads from L1 (hit-l1).
+		s2, err := NewTieredStore(newTestDiskCache(t, 1<<20), l2)
+		if err != nil {
+			t.Fatalf("NewTieredStore s2: %v", err)
+		}
+		f2 := &Fetcher{Store: s2, Client: newTestClient(t)}
+		serve(t, f2, http.MethodGet, "k-tiered", "/obj", cacheHitL2)
+		serve(t, f2, http.MethodGet, "k-tiered", "/obj", cacheHitL1)
+
+		// Cold L1 sharing L2 also reports hit-l2 on HEAD backfill.
+		s3, err := NewTieredStore(newTestDiskCache(t, 1<<20), l2)
+		if err != nil {
+			t.Fatalf("NewTieredStore s3: %v", err)
+		}
+		f3 := &Fetcher{Store: s3, Client: newTestClient(t)}
+		serve(t, f3, http.MethodHead, "k-tiered", "/obj", cacheHitL2)
+		serve(t, f3, http.MethodHead, "k-tiered", "/obj", cacheHitL1)
+	})
+}
