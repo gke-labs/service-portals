@@ -43,12 +43,44 @@ var _ dns.QueryEvaluator = (*EgressHandler)(nil)
 type EgressHandler struct {
 	podMap        *PodMap
 	store         *portalsv1.BindingStore
+	activity      *ActivityStore
 	transport     http.RoundTripper
 	signer        *proxy.CertSigner
 	searchDomains []string // all entries from /etc/resolv.conf search line
 	clusterDomain string   // cluster domain parsed from <namespace>.svc.<domain>
 	podSearchRest string   // search suffix after namespace from entry 0, e.g. "svc.cluster.local"
 	deduper       *refusalDeduper
+}
+
+// SetActivityStore attaches an ActivityStore to record intercepted HTTP, HTTPS, and DNS activity.
+func (h *EgressHandler) SetActivityStore(activity *ActivityStore) {
+	h.activity = activity
+}
+
+func (h *EgressHandler) recordActivity(pod *PodInfo, entry ActivityEntry) {
+	if h.activity == nil || pod == nil || pod.UID == "" {
+		return
+	}
+	h.activity.Record(pod.UID, entry)
+}
+
+func requestURL(proto portalsv1.Protocol, r *http.Request) string {
+	if r.Method == http.MethodConnect {
+		if r.Host != "" {
+			return r.Host
+		}
+		if r.URL != nil {
+			return r.URL.Host
+		}
+		return ""
+	}
+	if r.URL == nil {
+		return ""
+	}
+	if r.Host == "" {
+		return r.URL.String()
+	}
+	return string(proto) + "://" + r.Host + r.URL.RequestURI()
 }
 
 // NewEgressHandler creates an EgressHandler that resolves caller pods via podMap,
@@ -357,14 +389,17 @@ func (h *EgressHandler) EvaluateQuery(ctx context.Context, host string, qtype dn
 		decision, pod, policy = h.evaluateHTTP(clientAddr, portalsv1.ProtocolHTTPS, host)
 	}
 
+	dnsType := strings.TrimPrefix(qtype.String(), "Type")
 	switch decision {
 	case httpDecisionAllow:
+		h.recordActivity(pod, ActivityEntry{Protocol: "dns", Action: "allow", Reason: "allowed by policy", DNSName: host, DNSType: dnsType})
 		logger := scoped.Log(ctx)
 		if logger.V(1).Enabled() {
 			h.logDNSQuery(ctx, "dns query answered", host, qtype, clientAddr, pod, policy, "allowed by policy", "answered")
 		}
 		return dns.DecisionAllow
 	case httpDecisionHold:
+		h.recordActivity(pod, ActivityEntry{Protocol: "dns", Action: "drop", Reason: "pod has no policy", DNSName: host, DNSType: dnsType})
 		h.logDNSQuery(ctx, "dns query refused or dropped", host, qtype, clientAddr, pod, policy, "pod has no policy", "dropped")
 		return dns.DecisionDrop
 	case httpDecisionRefuseUnknown:
@@ -372,6 +407,7 @@ func (h *EgressHandler) EvaluateQuery(ctx context.Context, host string, qtype dn
 		h.logDNSQuery(ctx, "dns query refused or dropped", host, qtype, clientAddr, pod, policy, "unknown caller", "dropped")
 		return dns.DecisionDrop
 	case httpDecisionRefuse:
+		h.recordActivity(pod, ActivityEntry{Protocol: "dns", Action: "nxdomain", Reason: "name not in policy", DNSName: host, DNSType: dnsType})
 		h.logDNSQuery(ctx, "dns query refused or dropped", host, qtype, clientAddr, pod, policy, "name not in policy", "NXDOMAIN")
 		return dns.DecisionNXDomain
 	default:
@@ -429,28 +465,28 @@ func (h *EgressHandler) logDNSQuery(ctx context.Context, msg, host string, qtype
 
 // ServeHTTP decides an intercepted request from the caller pod's bound policy.
 func (h *EgressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodConnect {
-		http.Error(w, "CONNECT not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
+	start := time.Now()
 	clientAddr := parseRemoteAddr(r.RemoteAddr)
 	proto := portalsv1.ProtocolHTTP
 	if r.TLS != nil {
 		proto = portalsv1.ProtocolHTTPS
 	}
+	entry := ActivityEntry{Protocol: string(proto), Method: r.Method, URL: requestURL(proto, r)}
+	if r.Method == http.MethodConnect {
+		http.Error(w, "CONNECT not allowed", http.StatusMethodNotAllowed)
+		entry.Action, entry.Reason, entry.StatusCode, entry.Duration = "deny", "CONNECT not allowed", http.StatusMethodNotAllowed, time.Since(start)
+		h.recordActivity(h.lookupCaller(clientIP(clientAddr)), entry)
+		return
+	}
 
 	decision, pod, policy := h.evaluateHTTP(clientAddr, proto, r.Host)
-	remoteIP := clientIP(clientAddr)
-
 	switch decision {
 	case httpDecisionRefuseUnknown:
-		log.Printf("Request: %s %s | Caller: unknown (%s) | Action: denied", r.Method, r.Host, remoteIP)
+		log.Printf("Request: %s %s | Caller: unknown (%s) | Action: denied", r.Method, r.Host, clientIP(clientAddr))
 		http.Error(w, "Access Denied: unknown caller", http.StatusForbidden)
 		return
 	case httpDecisionHold:
-		caller := podCaller(pod)
-		log.Printf("Request: %s %s | Caller: %s (%s) | State: unbound | Action: drop", r.Method, r.Host, caller, remoteIP)
+		log.Printf("Request: %s %s | Caller: %s (%s) | State: unbound | Action: drop", r.Method, r.Host, podCaller(pod), clientIP(clientAddr))
 		// Hold the request with no response until the client's connection closes
 		// or the request is cancelled, so an unbound pod sees a timeout and retries
 		// rather than receiving a 403. By the time ServeHTTP returns, the client has
@@ -458,64 +494,61 @@ func (h *EgressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if ctx := r.Context(); ctx != nil && ctx.Done() != nil {
 			<-ctx.Done()
 		}
+		entry.Action, entry.Reason, entry.Duration = "drop", "pod has no policy", time.Since(start)
+		h.recordActivity(pod, entry)
 		return
-	case httpDecisionRefuse:
-		caller := podCaller(pod)
-		targetHost, port, err := requestTarget(r)
-		if err != nil {
-			log.Printf("Request: %s %q | Caller: %s | Action: denied (invalid destination: %v)", r.Method, r.Host, caller, err)
-			http.Error(w, "Access Denied: invalid destination host or port", http.StatusForbidden)
-			return
-		}
-		log.Printf("Request: %s %s:%d (proto: %s) | Caller: %s | Action: denied (no matching rule)", r.Method, targetHost, port, proto, caller)
-		http.Error(w, "Access Denied: request not allowed by egress policy", http.StatusForbidden)
-		return
-	case httpDecisionAllow:
+	}
+
+	h.serveBoundHTTP(w, r, pod, policy, proto, decision == httpDecisionAllow, start, entry)
+}
+
+func (h *EgressHandler) serveBoundHTTP(w http.ResponseWriter, r *http.Request, pod *PodInfo, policy *portalsv1.EgressPolicy, proto portalsv1.Protocol, allowed bool, start time.Time, entry ActivityEntry) {
+	deny := func(reason, msg string) {
+		http.Error(w, msg, http.StatusForbidden)
+		entry.Action, entry.Reason, entry.StatusCode, entry.Duration = "deny", reason, http.StatusForbidden, time.Since(start)
+		h.recordActivity(pod, entry)
 	}
 
 	caller := podCaller(pod)
-
 	targetHost, port, err := requestTarget(r)
 	if err != nil {
 		log.Printf("Request: %s %q | Caller: %s | Action: denied (invalid destination: %v)", r.Method, r.Host, caller, err)
-		http.Error(w, "Access Denied: invalid destination host or port", http.StatusForbidden)
+		deny("invalid destination", "Access Denied: invalid destination host or port")
 		return
 	}
 
-	rule := policy.Match(proto, targetHost, port)
+	var rule *portalsv1.EgressRule
+	if allowed {
+		rule = policy.Match(proto, targetHost, port)
+	}
 	if rule == nil {
 		log.Printf("Request: %s %s:%d (proto: %s) | Caller: %s | Action: denied (no matching rule)", r.Method, targetHost, port, proto, caller)
-		http.Error(w, "Access Denied: request not allowed by egress policy", http.StatusForbidden)
+		deny("no matching rule", "Access Denied: request not allowed by egress policy")
 		return
 	}
 
-	var dialScheme, dialHost string
+	var dialScheme, dialHost, backendURLStr string
 	backendURL, err := rule.BackendURL()
 	if err != nil {
 		log.Printf("Request: %s %s:%d | Caller: %s | Action: denied (invalid backend URL: %v)", r.Method, targetHost, port, caller, err)
-		http.Error(w, "Access Denied: invalid backend URL", http.StatusForbidden)
+		deny("invalid backend URL", "Access Denied: invalid backend URL")
 		return
 	}
 	if backendURL != nil {
-		dialScheme = backendURL.Scheme
-		dialHost = backendURL.Host
+		dialScheme, dialHost, backendURLStr = backendURL.Scheme, backendURL.Host, backendURL.String()
 	} else {
 		resolvedHost, err := h.resolveUpstreamHost(targetHost, pod)
 		if err != nil {
 			log.Printf("Request: %s %s:%d | Caller: %s | Action: denied (resolve error: %v)", r.Method, targetHost, port, caller, err)
-			http.Error(w, "Access Denied: cannot resolve host for caller", http.StatusForbidden)
+			deny("cannot resolve host", "Access Denied: cannot resolve host for caller")
 			return
 		}
-		dialScheme = string(proto)
-		dialHost = net.JoinHostPort(resolvedHost, strconv.Itoa(int(port)))
+		dialScheme, dialHost = string(proto), net.JoinHostPort(resolvedHost, strconv.Itoa(int(port)))
 	}
 
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
-	outReq.URL.Scheme = dialScheme
-	outReq.URL.Host = dialHost
-	outReq.Host = r.Host
-
+	outReq.URL.Scheme, outReq.URL.Host, outReq.Host = dialScheme, dialHost, r.Host
 	err = rule.ApplyEffects(outReq.Header, func(name string) ([]byte, error) {
 		sec, ok := h.store.ResolveSecret(pod.UID, name)
 		if !ok {
@@ -525,7 +558,7 @@ func (h *EgressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		log.Printf("Request: %s %s:%d | Caller: %s | Action: denied (effects error: %v)", r.Method, targetHost, port, caller, err)
-		http.Error(w, "Access Denied: error applying egress effects", http.StatusForbidden)
+		deny("effects error", "Access Denied: error applying egress effects")
 		return
 	}
 
@@ -534,13 +567,17 @@ func (h *EgressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		log.Printf("Request: %s %s:%d | Caller: %s | Action: proxy", r.Method, targetHost, port, caller)
 	}
-	proxy.Forward(w, outReq, h.transport)
+	rw := &activityResponseWriter{ResponseWriter: w, capturePortalHeaders: backendURL != nil}
+	proxy.Forward(rw, outReq, h.transport)
+	entry.Action, entry.StatusCode, entry.Duration = "allow", rw.status, time.Since(start)
+	entry.ResponseBytes, entry.BackendURL, entry.PortalHeaders = rw.bytes, backendURLStr, rw.portalHeaders
+	h.recordActivity(pod, entry)
 }
 
 func (h *EgressHandler) resolveCaller(addr net.Addr) (*PodInfo, *portalsv1.EgressPolicy, error) {
 	remoteIP := clientIP(addr)
-	pod, err := h.lookupCaller(remoteIP)
-	if err != nil {
+	pod := h.lookupCaller(remoteIP)
+	if pod == nil {
 		return nil, nil, fmt.Errorf("unknown caller (%s)", remoteIP)
 	}
 
@@ -572,15 +609,15 @@ func clientIP(addr net.Addr) string {
 	return ""
 }
 
-func (h *EgressHandler) lookupCaller(ip string) (*PodInfo, error) {
+func (h *EgressHandler) lookupCaller(ip string) *PodInfo {
 	if h.podMap == nil {
-		return nil, errors.New("no pod map")
+		return nil
 	}
 	pod, ok := h.podMap.GetPodByIP(ip)
 	if !ok || pod == nil || pod.UID == "" {
-		return nil, errors.New("pod not found")
+		return nil
 	}
-	return pod, nil
+	return pod
 }
 
 func podCaller(pod *PodInfo) string {

@@ -100,6 +100,7 @@ type Config struct {
 	RulesDir          string
 	PodMap            *PodMap
 	BindingStore      *portalsv1.BindingStore
+	ActivityStore     *ActivityStore
 	BindSocketPath    string
 	ServeDNS          bool
 	DNSBindAddr       string
@@ -306,6 +307,7 @@ func Run(ctx context.Context, config Config) error {
 	}
 
 	var store *portalsv1.BindingStore
+	var activity *ActivityStore
 	var adminSrv *http.Server
 	var adminListener net.Listener
 	var adminSockPath string
@@ -319,6 +321,11 @@ func Run(ctx context.Context, config Config) error {
 			}
 		}
 		pm.SetBindingStore(store)
+		activity = config.ActivityStore
+		if activity == nil {
+			activity = NewActivityStore()
+		}
+		pm.SetActivityStore(activity)
 
 		// Security: The PodBindService gRPC API must bind exclusively to a private Unix domain
 		// socket reachable only by the proxy UID and root (mode 0600), never a TCP address.
@@ -443,7 +450,9 @@ func Run(ctx context.Context, config Config) error {
 			signer = s
 		}
 
-		handler = NewEgressHandler(pm, store, transport, signer)
+		eh := NewEgressHandler(pm, store, transport, signer)
+		eh.SetActivityStore(activity)
+		handler = eh
 	} else if rulesDir != "" {
 		var fallbackHandler http.Handler
 		if fallback != nil {

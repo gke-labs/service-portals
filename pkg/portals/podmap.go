@@ -45,6 +45,7 @@ type PodMap struct {
 	byUID    map[string]*PodInfo
 	byIP     map[string]*PodInfo
 	store    *portalsv1.BindingStore
+	activity *ActivityStore
 	watchers []chan struct{}
 }
 
@@ -59,6 +60,14 @@ func (pm *PodMap) SetBindingStore(store *portalsv1.BindingStore) {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	pm.store = store
+}
+
+// SetActivityStore associates an ActivityStore with the PodMap so removed pods
+// enter bounded post-exit retention.
+func (pm *PodMap) SetActivityStore(activity *ActivityStore) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	pm.activity = activity
 }
 
 func (pm *PodMap) addOrUpdateLocked(info *PodInfo) {
@@ -122,10 +131,14 @@ func (pm *PodMap) RemovePod(uid string) {
 		pm.notifyWatchersLocked()
 	}
 	store := pm.store
+	activity := pm.activity
 	pm.mu.Unlock()
 
 	if store != nil {
 		store.RemovePod(uid)
+	}
+	if activity != nil {
+		activity.markPodExited(uid)
 	}
 }
 
@@ -158,11 +171,17 @@ func (pm *PodMap) SynchronizePods(pods []PodInfo) {
 		pm.notifyWatchersLocked()
 	}
 	store := pm.store
+	activity := pm.activity
 	pm.mu.Unlock()
 
 	if store != nil {
 		for _, uid := range removed {
 			store.RemovePod(uid)
+		}
+	}
+	if activity != nil {
+		for _, uid := range removed {
+			activity.markPodExited(uid)
 		}
 	}
 }
@@ -177,11 +196,15 @@ func (pm *PodMap) runPreboundGC(ctx context.Context, ttl, interval time.Duration
 		case <-ticker.C:
 			pm.mu.RLock()
 			store := pm.store
+			activity := pm.activity
 			pm.mu.RUnlock()
 			if store != nil {
 				for _, uid := range store.DropExpiredAbsent(now().Add(-ttl), pm.HasPod) {
 					klog.FromContext(ctx).Info("garbage-collected expired pre-bound pod binding", "podUID", uid)
 				}
+			}
+			if activity != nil {
+				activity.pruneExited(now(), pm.HasPod)
 			}
 		}
 	}

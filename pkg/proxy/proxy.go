@@ -111,6 +111,12 @@ func (p *HTTPProxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	Forward(w, outReq, p.Transport)
 }
 
+func filterResponseHeaders(w http.ResponseWriter, h http.Header) {
+	if f, ok := w.(interface{ FilterResponseHeaders(http.Header) }); ok {
+		f.FilterResponseHeaders(h)
+	}
+}
+
 // Forward sends req via transport and writes the upstream response to w.
 // It removes RFC 7230 hop-by-hop headers from both the request and response,
 // strips X-Forwarded-For, copies trailers, streams the body, and tunnels
@@ -179,11 +185,18 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 
 	// Announce trailers
 	if len(resp.Trailer) > 0 {
-		var trailerKeys []string
+		announced := make(http.Header, len(resp.Trailer))
 		for k := range resp.Trailer {
-			trailerKeys = append(trailerKeys, k)
+			announced[k] = nil
 		}
-		w.Header().Set("Trailer", strings.Join(trailerKeys, ","))
+		filterResponseHeaders(w, announced)
+		if len(announced) > 0 {
+			trailerKeys := make([]string, 0, len(announced))
+			for k := range announced {
+				trailerKeys = append(trailerKeys, k)
+			}
+			w.Header().Set("Trailer", strings.Join(trailerKeys, ","))
+		}
 	}
 
 	w.WriteHeader(resp.StatusCode)
@@ -211,6 +224,7 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 	}
 
 	// Copy trailers after body
+	filterResponseHeaders(w, resp.Trailer)
 	for k, vv := range resp.Trailer {
 		for _, v := range vv {
 			w.Header().Add(k, v)
@@ -336,6 +350,7 @@ func handleUpgradeResponse(w http.ResponseWriter, req *http.Request, resp *http.
 	for k, vv := range resp.Header {
 		w.Header()[k] = append(w.Header()[k], vv...)
 	}
+	filterResponseHeaders(w, w.Header())
 	resp.Header = w.Header()
 	resp.Body = nil
 	if err := resp.Write(brw); err != nil {

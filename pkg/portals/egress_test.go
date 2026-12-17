@@ -3005,7 +3005,7 @@ func TestEgressHandler_HTTPSUpgradeWithReplaceHeaders(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_, _ = fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: %s\r\nX-Stream-Proto: %s\r\n\r\n", upgrade, r.Header.Get("X-Stream-Protocol-Version"))
+		_, _ = fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: %s\r\nX-Stream-Proto: %s\r\nX-Service-Portal-Upgrade: secret\r\n\r\n", upgrade, r.Header.Get("X-Stream-Protocol-Version"))
 		_ = brw.Flush()
 		for range 2 {
 			line, err := brw.ReadString('\n')
@@ -3070,6 +3070,8 @@ func TestEgressHandler_HTTPSUpgradeWithReplaceHeaders(t *testing.T) {
 		ForceAttemptHTTP2: true,
 	}
 	handler := NewEgressHandler(pm, store, upstreamTransport, signer)
+	act := NewActivityStore()
+	handler.SetActivityStore(act)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -3133,7 +3135,7 @@ func TestEgressHandler_HTTPSUpgradeWithReplaceHeaders(t *testing.T) {
 			if resp.StatusCode != http.StatusSwitchingProtocols {
 				t.Fatalf("status = %d, want 101", resp.StatusCode)
 			}
-			if !strings.EqualFold(resp.Header.Get("Upgrade"), tc.upgrade) || resp.Header.Get("X-Stream-Proto") != tc.streamProto {
+			if !strings.EqualFold(resp.Header.Get("Upgrade"), tc.upgrade) || resp.Header.Get("X-Stream-Proto") != tc.streamProto || resp.Header.Get("X-Service-Portal-Upgrade") != "" {
 				t.Fatalf("unexpected upgrade response headers: %v", resp.Header)
 			}
 			for _, msg := range []string{"frame-one\n", "frame-two\n"} {
@@ -3150,4 +3152,16 @@ func TestEgressHandler_HTTPSUpgradeWithReplaceHeaders(t *testing.T) {
 			}
 		})
 	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if entries, _, _ := act.Query(podUID, 0, 0); len(entries) == 3 {
+			if entries[0].StatusCode != http.StatusOK || entries[1].StatusCode != http.StatusSwitchingProtocols || entries[2].StatusCode != http.StatusSwitchingProtocols || len(entries[1].PortalHeaders) != 0 {
+				t.Fatalf("unexpected upgrade activity entries: %+v", entries)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for HTTPS upgrade activity entries")
 }
