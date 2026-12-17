@@ -44,6 +44,11 @@ const (
 	interceptLabelVal = "true"
 )
 
+var (
+	errNoNetnsEntry  = errors.New("no network namespace entry")
+	errNetnsNotFound = errors.New("network namespace not found")
+)
+
 type pluginConfig struct {
 	socketPath     string
 	pluginName     string
@@ -73,6 +78,7 @@ type portalPlugin struct {
 	activePods   map[string]portals.PodInfo
 	runIptables  func([][]string) error
 	runIp6tables func([][]string) error
+	hostLinksFn  func(context.Context) (map[string]string, error)
 }
 
 func envOrDefault(key, fallback string) string {
@@ -165,24 +171,33 @@ func (p *portalPlugin) validateRuntime(pod *api.PodSandbox) error {
 	return nil
 }
 
-func (p *portalPlugin) findNetnsPath(pod *api.PodSandbox) (string, error) {
+func networkNamespacePath(pod *api.PodSandbox) string {
 	if pod == nil || pod.Linux == nil {
-		return "", fmt.Errorf("pod %s has no Linux configuration (no network namespace entry)", podID(pod))
+		return ""
 	}
-
-	var netnsPath string
 	for _, ns := range pod.Linux.Namespaces {
-		if ns.Type == "network" && ns.Path != "" {
-			netnsPath = ns.Path
-			break
+		if ns != nil && ns.Type == "network" && ns.Path != "" {
+			return ns.Path
 		}
 	}
+	return ""
+}
+
+func (p *portalPlugin) findNetnsPath(pod *api.PodSandbox) (string, error) {
+	if pod == nil || pod.Linux == nil {
+		return "", fmt.Errorf("pod %s has no Linux configuration (%w)", podID(pod), errNoNetnsEntry)
+	}
+
+	netnsPath := networkNamespacePath(pod)
 	if netnsPath == "" {
-		return "", fmt.Errorf("pod %s has no network namespace entry (hostNetwork pods cannot be intercepted)", podID(pod))
+		return "", fmt.Errorf("pod %s has %w (hostNetwork pods cannot be intercepted)", podID(pod), errNoNetnsEntry)
 	}
 
 	targetStat, err := os.Stat(netnsPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("stat netns path %s for pod %s (%w): %w", netnsPath, podID(pod), errNetnsNotFound, err)
+		}
 		return "", fmt.Errorf("stat netns path %s for pod %s: %w", netnsPath, podID(pod), err)
 	}
 
@@ -195,6 +210,18 @@ func (p *portalPlugin) findNetnsPath(pod *api.PodSandbox) (string, error) {
 	}
 
 	return netnsPath, nil
+}
+
+// shouldSkipStaleSandbox reports whether a network resolution error during
+// Synchronize indicates a stopped, failed, or tearing-down sandbox without a
+// live network namespace (Pid == 0 and no running/paused containers). Live
+// hostNetwork pods, pods pointing at the host netns, and live pods with a
+// missing netns path remain fail-closed.
+func shouldSkipStaleSandbox(pod *api.PodSandbox, runningCtrs int, err error) bool {
+	if pod == nil || pod.Pid != 0 || runningCtrs != 0 {
+		return false
+	}
+	return errors.Is(err, errNoNetnsEntry) || errors.Is(err, errNetnsNotFound)
 }
 
 func buildHostNetfilterRules(isIPv6 bool, hostIface, proxyHost, proxyPort, proxyHTTPSPort, proxyDNSPort string) [][]string {
@@ -780,6 +807,13 @@ func (p *portalPlugin) RemovePodSandbox(ctx context.Context, pod *api.PodSandbox
 	return p.cleanupPod(ctx, pod)
 }
 
+func (p *portalPlugin) getHostLinks(ctx context.Context) (map[string]string, error) {
+	if p.hostLinksFn != nil {
+		return p.hostLinksFn(ctx)
+	}
+	return networking.ListHostLinks(ctx)
+}
+
 func (p *portalPlugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, containers []*api.Container) ([]*api.ContainerUpdate, error) {
 	log := klog.FromContext(ctx)
 	log.Info("Synchronize called", "pods", len(pods), "containers", len(containers))
@@ -787,6 +821,13 @@ func (p *portalPlugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, 
 	type resolvedPod struct {
 		pod   *api.PodSandbox
 		state podNetworkState
+	}
+
+	runningContainers := make(map[string]int, len(containers))
+	for _, ctr := range containers {
+		if ctr != nil && (ctr.State == api.ContainerState_CONTAINER_RUNNING || ctr.State == api.ContainerState_CONTAINER_PAUSED) {
+			runningContainers[ctr.PodSandboxId]++
+		}
 	}
 
 	var syncErrors []error
@@ -807,7 +848,7 @@ func (p *portalPlugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, 
 		// matched pods resolve their veth interface from a single host link query.
 		if hostLinks == nil {
 			var err error
-			hostLinks, err = networking.ListHostLinks(ctx)
+			hostLinks, err = p.getHostLinks(ctx)
 			if err != nil {
 				log.Error(err, "Failed to list host network interfaces during Synchronize")
 				return nil, fmt.Errorf("list host network interfaces: %w", err)
@@ -816,7 +857,18 @@ func (p *portalPlugin) Synchronize(ctx context.Context, pods []*api.PodSandbox, 
 		log.Info("Synchronizing existing intercepted pod sandbox", "pod", podID(pod), "id", pod.Id)
 		state, err := p.resolvePodNetwork(ctx, pod, hostLinks)
 		if err != nil {
-			log.Error(err, "Error synchronizing rules for pod", "pod", podID(pod))
+			runningCtrs := runningContainers[pod.Id]
+			logFields := []any{
+				"pod", podID(pod), "id", pod.Id, "pid", pod.Pid, "ipCount", len(pod.Ips),
+				"hasNetns", networkNamespacePath(pod) != "", "runtimeHandler", getRuntimeClass(pod),
+				"runningContainers", runningCtrs,
+			}
+			if shouldSkipStaleSandbox(pod, runningCtrs, err) {
+				log.Info("Skipping stopped or stale pod sandbox without live network namespace during Synchronize",
+					append(logFields, "reason", err.Error())...)
+				continue
+			}
+			log.Error(err, "Error synchronizing rules for pod", logFields...)
 			syncErrors = append(syncErrors, fmt.Errorf("pod %s: %w", podID(pod), err))
 			continue
 		}
