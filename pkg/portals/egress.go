@@ -546,7 +546,7 @@ func (h *EgressHandler) resolveCaller(addr net.Addr) (*PodInfo, *portalsv1.Egres
 
 	var policy *portalsv1.EgressPolicy
 	if h.store != nil {
-		policy = h.store.Policy(pod.UID)
+		policy = h.store.EffectivePolicy(pod.UID, pod.Namespace)
 	}
 	if policy == nil {
 		return pod, nil, fmt.Errorf("unbound pod (%s)", pod.UID)

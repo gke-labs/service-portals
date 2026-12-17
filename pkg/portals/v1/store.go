@@ -17,6 +17,7 @@ package portalsv1
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -24,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -77,9 +79,10 @@ type podEntry struct {
 // and secrets and implements PodBindServiceServer.
 type BindingStore struct {
 	UnimplementedPodBindServiceServer
-	mu   sync.RWMutex
-	pods map[string]*podEntry
-	dir  string
+	mu         sync.RWMutex
+	pods       map[string]*podEntry
+	nsDefaults map[string]*EgressPolicy
+	dir        string
 }
 
 var _ PodBindServiceServer = (*BindingStore)(nil)
@@ -92,7 +95,7 @@ func NewBindingStore(dir string) (*BindingStore, error) {
 			return nil, err
 		}
 	}
-	s := &BindingStore{pods: make(map[string]*podEntry), dir: dir}
+	s := &BindingStore{pods: make(map[string]*podEntry), nsDefaults: make(map[string]*EgressPolicy), dir: dir}
 	if dir != "" {
 		return s, s.loadFromDisk()
 	}
@@ -121,11 +124,12 @@ func checkDir(dir string) error {
 
 const (
 	bindingFileSuffix    = ".pb"
+	nsDefaultFileSuffix  = ".nspb"
 	oldBindingFileSuffix = ".json"
 )
 
-func (s *BindingStore) dropEntry(podUID, path, reason string) {
-	log.Printf("dropping binding entry for pod %s: %s", podUID, reason)
+func (s *BindingStore) dropEntry(key, path, reason string) {
+	log.Printf("dropping binding entry %s: %s", key, reason)
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		log.Printf("failed to remove %s: %v", path, err)
 	}
@@ -144,6 +148,19 @@ func (s *BindingStore) loadFromDisk() error {
 		if strings.HasPrefix(d.Name(), ".tmp-") {
 			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 				log.Printf("failed to remove temp file %s: %v", d.Name(), err)
+			}
+			continue
+		}
+		if strings.HasSuffix(d.Name(), nsDefaultFileSuffix) {
+			ns, err := url.PathUnescape(strings.TrimSuffix(d.Name(), nsDefaultFileSuffix))
+			fi, fiErr := d.Info()
+			var pol EgressPolicy
+			if err != nil || ns == "" || fiErr != nil || fi.Mode().Perm()&0077 != 0 {
+				s.dropEntry("namespace "+d.Name(), path, "invalid or insecure file")
+			} else if data, err := os.ReadFile(path); err != nil || proto.Unmarshal(data, &pol) != nil || validateNamespaceDefaultPolicy(&pol) != nil {
+				s.dropEntry("namespace "+ns, path, "unreadable or invalid policy")
+			} else {
+				s.nsDefaults[ns] = &pol
 			}
 			continue
 		}
@@ -211,6 +228,10 @@ func (s *BindingStore) filePath(podUID string) string {
 	return filepath.Join(s.dir, url.PathEscape(podUID)+bindingFileSuffix)
 }
 
+func (s *BindingStore) nsFilePath(namespace string) string {
+	return filepath.Join(s.dir, url.PathEscape(namespace)+nsDefaultFileSuffix)
+}
+
 func (s *BindingStore) saveLocked(podUID string, entry *podEntry) error {
 	if s.dir == "" {
 		return nil
@@ -231,13 +252,17 @@ func (s *BindingStore) saveLocked(podUID string, entry *podEntry) error {
 			}
 		}
 	}
-	data, err := proto.Marshal(stored)
+	return s.writeProtoAtomic(s.filePath(podUID), stored)
+}
+
+func (s *BindingStore) writeProtoAtomic(dst string, msg proto.Message) error {
+	data, err := proto.Marshal(msg)
 	if err != nil {
-		return fmt.Errorf("marshaling entry for pod %s: %w", podUID, err)
+		return fmt.Errorf("marshaling %s: %w", filepath.Base(dst), err)
 	}
 	f, err := os.CreateTemp(s.dir, ".tmp-*")
 	if err != nil {
-		return fmt.Errorf("creating temp file for pod %s: %w", podUID, err)
+		return fmt.Errorf("creating temp file: %w", err)
 	}
 	tmp := f.Name()
 	defer func() {
@@ -258,10 +283,10 @@ func (s *BindingStore) saveLocked(podUID string, entry *podEntry) error {
 		err = cErr
 	}
 	if err != nil {
-		return fmt.Errorf("writing temp file for pod %s: %w", podUID, err)
+		return fmt.Errorf("writing temp file: %w", err)
 	}
-	if err := os.Rename(tmp, s.filePath(podUID)); err != nil {
-		return fmt.Errorf("committing entry for pod %s: %w", podUID, err)
+	if err := os.Rename(tmp, dst); err != nil {
+		return fmt.Errorf("committing %s: %w", filepath.Base(dst), err)
 	}
 	tmp = ""
 	return nil
@@ -498,6 +523,77 @@ func (s *BindingStore) Policy(podUID string) *EgressPolicy {
 		return nil
 	}
 	return entry.policy
+}
+
+func validateNamespaceDefaultPolicy(policy *EgressPolicy) error {
+	errs := []error{policy.Validate()}
+	for i, r := range policy.GetRules() {
+		if len(r.GetHttp().GetEffects().GetReplaceHeaders()) > 0 || len(r.GetHttps().GetEffects().GetReplaceHeaders()) > 0 {
+			errs = append(errs, fmt.Errorf("rules[%d]: replace_headers is not allowed in namespace default policy", i))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// SetNamespaceDefault validates and stores a default egress policy for namespace.
+// Rules with replace_headers are rejected so secrets remain strictly per-pod.
+func (s *BindingStore) SetNamespaceDefault(namespace string, policy *EgressPolicy) error {
+	if namespace == "" {
+		return errors.New("namespace cannot be empty")
+	}
+	if err := validateNamespaceDefaultPolicy(policy); err != nil {
+		return err
+	}
+	cloned := proto.CloneOf(policy)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dir != "" {
+		if err := s.writeProtoAtomic(s.nsFilePath(namespace), cloned); err != nil {
+			return fmt.Errorf("persisting namespace default for %s: %w", namespace, err)
+		}
+	}
+	s.nsDefaults[namespace] = cloned
+	return nil
+}
+
+// NamespaceDefault returns a copy of the default egress policy for namespace, or nil if unset.
+func (s *BindingStore) NamespaceDefault(namespace string) *EgressPolicy {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return proto.CloneOf(s.nsDefaults[namespace])
+}
+
+// DeleteNamespaceDefault removes the default egress policy for namespace.
+func (s *BindingStore) DeleteNamespaceDefault(namespace string) error {
+	if namespace == "" {
+		return errors.New("namespace cannot be empty")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dir != "" {
+		if err := os.Remove(s.nsFilePath(namespace)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("removing namespace default for %s: %w", namespace, err)
+		}
+	}
+	delete(s.nsDefaults, namespace)
+	return nil
+}
+
+// EffectivePolicy returns the merged egress policy for (podUID, namespace), or nil
+// if neither exists. Per-pod rules precede namespace defaults so EgressPolicy.Match
+// awards exact ties to the pod. Callers must not modify the returned policy.
+func (s *BindingStore) EffectivePolicy(podUID, namespace string) *EgressPolicy {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	nsPol := s.nsDefaults[namespace]
+	entry, ok := s.pods[podUID]
+	if !ok || !entry.bound {
+		return nsPol
+	}
+	if nsPol == nil {
+		return entry.policy
+	}
+	return &EgressPolicy{Rules: slices.Concat(entry.policy.GetRules(), nsPol.GetRules())}
 }
 
 // ResolveSecret resolves a named secret for the given pod UID.

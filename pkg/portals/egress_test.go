@@ -3151,3 +3151,65 @@ func TestEgressHandler_HTTPSUpgradeWithReplaceHeaders(t *testing.T) {
 		})
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestEgressHandler_NamespaceDefaultAndMerge(t *testing.T) {
+	var hitHost, hitAuth string
+	signer, err := proxy.NewCertSigner(createTestCA(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm, store := newTestEnv(t)
+	pm.AddOrUpdatePod(&PodInfo{UID: "pod-u", Namespace: "team-a", Name: "u", IPs: []string{"10.244.0.10"}})
+	pm.AddOrUpdatePod(&PodInfo{UID: "pod-b", Namespace: "team-a", Name: "b", IPs: []string{"10.244.0.11"}})
+	pm.AddOrUpdatePod(&PodInfo{UID: "pod-o", Namespace: "other", Name: "o", IPs: []string{"10.244.0.12"}})
+	if err := store.SetNamespaceDefault("team-a", &portalsv1.EgressPolicy{Rules: []*portalsv1.EgressRule{
+		{Http: &portalsv1.HttpRule{Hostnames: []string{"cache.example.com"}, Effects: &portalsv1.HttpRuleEffects{BackendUrl: "http://ns:80"}}},
+		{Https: &portalsv1.HttpsRule{Hostnames: []string{"pkg.example.com"}, Effects: &portalsv1.HttpRuleEffects{BackendUrl: "http://ns:80"}}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	h := NewEgressHandler(pm, store, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hitHost, hitAuth = r.URL.Host, r.Header.Get("Authorization")
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("")), Header: http.Header{}}, nil
+	}), signer)
+	doReq := func(addr net.Addr, target string) int {
+		w, req := httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, target, nil)
+		req.RemoteAddr = addr.String()
+		req.Header.Set("Authorization", "placeholder")
+		if strings.HasPrefix(target, "https://") {
+			req.TLS = &tls.ConnectionState{}
+		}
+		h.ServeHTTP(w, req)
+		return w.Code
+	}
+	uAddr, bAddr, oAddr := &net.TCPAddr{IP: net.ParseIP("10.244.0.10"), Port: 1}, &net.TCPAddr{IP: net.ParseIP("10.244.0.11"), Port: 1}, &net.TCPAddr{IP: net.ParseIP("10.244.0.12"), Port: 1}
+	sni := func(name string) error {
+		_, err := h.GetCertificate(&tls.ClientHelloInfo{ServerName: name, Conn: &mockConn{remoteAddr: uAddr}})
+		return err
+	}
+	if doReq(uAddr, "http://cache.example.com/") != 200 || hitHost != "ns:80" || hitAuth != "placeholder" ||
+		doReq(uAddr, "https://pkg.example.com/") != 200 || hitHost != "ns:80" ||
+		doReq(uAddr, "http://blocked.example.com/") != 403 || sni("pkg.example.com") != nil || sni("blocked.example.com") == nil ||
+		h.EvaluateQuery(t.Context(), "pkg.example.com", dnsmessage.TypeA, uAddr) != dns.DecisionAllow ||
+		h.EvaluateQuery(t.Context(), "blocked.example.com", dnsmessage.TypeA, uAddr) != dns.DecisionNXDomain ||
+		h.EvaluateQuery(t.Context(), "pkg.example.com", dnsmessage.TypeA, oAddr) != dns.DecisionDrop {
+		t.Fatalf("unexpected unbound namespace-default enforcement (host=%q auth=%q)", hitHost, hitAuth)
+	}
+	podRule := &portalsv1.HttpRule{Hostnames: []string{"cache.example.com"}, Effects: &portalsv1.HttpRuleEffects{
+		BackendUrl: "http://pod:80", ReplaceHeaders: []*portalsv1.CredentialHeader{{Header: "Authorization", Prefix: "Bearer ", CredentialUri: "secret://tok"}},
+	}}
+	if _, err := store.Bind(t.Context(), &portalsv1.PodPolicy{PodUid: "pod-b", Policy: &portalsv1.EgressPolicy{Rules: []*portalsv1.EgressRule{{Http: podRule}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InjectSecrets(t.Context(), &portalsv1.PodSecrets{PodUid: "pod-b", Secrets: map[string]*portalsv1.Secret{"tok": {Value: []byte("pod-secret")}}}); err != nil {
+		t.Fatal(err)
+	}
+	if code := doReq(bAddr, "http://cache.example.com/"); code != 200 || hitHost != "pod:80" || hitAuth != "Bearer pod-secret" ||
+		h.EvaluateQuery(t.Context(), "pkg.example.com", dnsmessage.TypeA, bAddr) != dns.DecisionAllow {
+		t.Fatalf("merged tie/DNS failed: code=%d host=%q auth=%q", code, hitHost, hitAuth)
+	}
+}

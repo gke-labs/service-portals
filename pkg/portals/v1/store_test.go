@@ -1297,3 +1297,75 @@ func TestBindingStore_SecretMetadata(t *testing.T) {
 		t.Fatalf("replaced github-token metadata = %v, want %v", replacedResp.GetSecretMetadata()["github-token"], wantMeta2)
 	}
 }
+
+func TestBindingStore_NamespaceDefaultPersistence(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "bindings")
+	s := mustNewStore(t, dir)
+	nsPol := &EgressPolicy{Rules: []*EgressRule{{Https: &HttpsRule{Hostnames: []string{"proxy.golang.org"}}}}}
+	bothReplace := &EgressPolicy{Rules: []*EgressRule{
+		{Http: &HttpRule{Hostnames: []string{"a.example.com"}, Effects: &HttpRuleEffects{ReplaceHeaders: []*CredentialHeader{{Header: "Authorization", CredentialUri: "secret://a"}}}}},
+		{Https: &HttpsRule{Hostnames: []string{"b.example.com"}, Effects: &HttpRuleEffects{ReplaceHeaders: []*CredentialHeader{{Header: "Authorization", CredentialUri: "secret://b"}}}}},
+	}}
+	if s.SetNamespaceDefault("", nsPol) == nil || s.SetNamespaceDefault("team-a", nil) == nil || s.SetNamespaceDefault("team-a", invalidTestPolicy()) == nil {
+		t.Fatal("expected errors for empty namespace, nil policy, and invalid policy")
+	}
+	if err := s.SetNamespaceDefault("team-a", bothReplace); err == nil || !strings.Contains(err.Error(), "rules[0]") || !strings.Contains(err.Error(), "rules[1]") {
+		t.Fatalf("expected joined replace_headers errors, got %v", err)
+	}
+	if err := s.SetNamespaceDefault("team-a", nsPol); err != nil {
+		t.Fatalf("SetNamespaceDefault: %v", err)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "team-a.nspb")); err != nil || fi.Mode().Perm() != 0600 {
+		t.Fatalf("expected 0600 team-a.nspb, got err=%v fi=%v", err, fi)
+	}
+	if _, err := s.Bind(t.Context(), &PodPolicy{PodUid: "pod-gc", Policy: validTestPolicy()}); err != nil {
+		t.Fatal(err)
+	}
+	s.RemovePod("pod-gc")
+	s.DropAbsent(nil)
+	s.DropExpiredAbsent(time.Now().Add(time.Second), nil)
+	badData, err := proto.Marshal(validTestPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tampered.nspb"), badData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s = mustNewStore(t, dir)
+	if !proto.Equal(s.NamespaceDefault("team-a"), nsPol) || s.NamespaceDefault("tampered") != nil {
+		t.Fatal("unexpected namespace defaults after GC and restart")
+	}
+	if s.DeleteNamespaceDefault("") == nil || s.DeleteNamespaceDefault("team-a") != nil || s.EffectivePolicy("pod-1", "team-a") != nil || mustNewStore(t, dir).NamespaceDefault("team-a") != nil {
+		t.Fatal("DeleteNamespaceDefault did not clear memory/disk")
+	}
+}
+
+func TestBindingStore_EffectivePolicyMerge(t *testing.T) {
+	s := mustNewStore(t, "")
+	if s.EffectivePolicy("pod-1", "team-a") != nil {
+		t.Fatal("expected nil effective policy when unset")
+	}
+	if err := s.SetNamespaceDefault("team-a", &EgressPolicy{Rules: []*EgressRule{
+		{Http: &HttpRule{Hostnames: []string{"tie.example.com"}, Effects: &HttpRuleEffects{BackendUrl: "http://ns:80"}}},
+		{Http: &HttpRule{Hostnames: []string{"exact.sub.example.com"}, Effects: &HttpRuleEffects{BackendUrl: "http://ns-exact:80"}}},
+		{Https: &HttpsRule{Hostnames: []string{"proxy.golang.org"}}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if s.EffectivePolicy("pod-1", "team-a") == nil || s.EffectivePolicy("pod-1", "other") != nil {
+		t.Fatal("expected namespace default active only in team-a")
+	}
+	if _, err := s.Bind(t.Context(), &PodPolicy{PodUid: "pod-1", Policy: &EgressPolicy{Rules: []*EgressRule{
+		{Http: &HttpRule{Hostnames: []string{"tie.example.com"}, Effects: &HttpRuleEffects{BackendUrl: "http://pod:80"}}},
+		{Http: &HttpRule{Hostnames: []string{"*.sub.example.com"}, Effects: &HttpRuleEffects{BackendUrl: "http://pod-wild:80"}}},
+		{Https: &HttpsRule{Hostnames: []string{"api.github.com"}}},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	eff := s.EffectivePolicy("pod-1", "team-a")
+	if eff.Match(ProtocolHTTP, "tie.example.com", 80).GetHttp().GetEffects().GetBackendUrl() != "http://pod:80" ||
+		eff.Match(ProtocolHTTP, "exact.sub.example.com", 80).GetHttp().GetEffects().GetBackendUrl() != "http://ns-exact:80" ||
+		eff.Match(ProtocolHTTPS, "proxy.golang.org", 443) == nil || eff.Match(ProtocolHTTPS, "api.github.com", 443) == nil {
+		t.Fatal("unexpected merged EffectivePolicy match results")
+	}
+}
