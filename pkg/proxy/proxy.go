@@ -113,9 +113,10 @@ func (p *HTTPProxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 
 // Forward sends req via transport and writes the upstream response to w.
 // It removes RFC 7230 hop-by-hop headers from both the request and response,
-// strips X-Forwarded-For, copies trailers, streams the body, and tunnels
-// HTTP 101 Switching Protocols upgrades for allowlisted protocols (WebSocket
-// and SPDY/3.1).
+// strips X-Forwarded-For from requests and internal X-Service-Portal-*
+// headers and trailers from responses, copies trailers, streams the body, and
+// tunnels HTTP 101 Switching Protocols upgrades for allowlisted protocols
+// (WebSocket and SPDY/3.1).
 func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripper) {
 	if transport == nil {
 		transport = http.DefaultTransport
@@ -168,8 +169,9 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 		}
 	}()
 
-	// Remove hop-by-hop headers in response
+	// Remove hop-by-hop headers and internal portal headers in response
 	removeHopByHopHeaders(resp.Header)
+	stripPortalHeaders(resp.Header)
 
 	for k, vv := range resp.Header {
 		for _, v := range vv {
@@ -177,13 +179,19 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 		}
 	}
 
-	// Announce trailers
+	// Announce non-portal trailers without deleting portal keys from resp.Trailer
+	// before copying the body, so Go's HTTP client still reads and populates trailers.
 	if len(resp.Trailer) > 0 {
 		var trailerKeys []string
 		for k := range resp.Trailer {
+			if isPortalHeader(k) {
+				continue
+			}
 			trailerKeys = append(trailerKeys, k)
 		}
-		w.Header().Set("Trailer", strings.Join(trailerKeys, ","))
+		if len(trailerKeys) > 0 {
+			w.Header().Set("Trailer", strings.Join(trailerKeys, ","))
+		}
 	}
 
 	w.WriteHeader(resp.StatusCode)
@@ -210,7 +218,8 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 		}
 	}
 
-	// Copy trailers after body
+	// Drop internal portal trailers and copy remaining trailers after body
+	stripPortalHeaders(resp.Trailer)
 	for k, vv := range resp.Trailer {
 		for _, v := range vv {
 			w.Header().Add(k, v)
@@ -333,6 +342,7 @@ func handleUpgradeResponse(w http.ResponseWriter, req *http.Request, resp *http.
 		closeConns()
 	}()
 
+	stripPortalHeaders(resp.Header)
 	for k, vv := range resp.Header {
 		w.Header()[k] = append(w.Header()[k], vv...)
 	}
@@ -358,6 +368,20 @@ func handleUpgradeResponse(w http.ResponseWriter, req *http.Request, resp *http.
 		<-errc
 	}
 	log.Printf("Proxied upgrade %s %s (%s) -> %s", req.Method, req.URL, reqUpType, resp.Status)
+}
+
+const portalHeaderPrefix = "X-Service-Portal-"
+
+func isPortalHeader(name string) bool {
+	return len(name) >= len(portalHeaderPrefix) && strings.EqualFold(name[:len(portalHeaderPrefix)], portalHeaderPrefix)
+}
+
+func stripPortalHeaders(h http.Header) {
+	for k := range h {
+		if isPortalHeader(k) {
+			delete(h, k)
+		}
+	}
 }
 
 func closeUpgradeConn(label string, c io.Closer) {

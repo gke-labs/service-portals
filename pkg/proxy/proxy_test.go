@@ -470,3 +470,171 @@ func TestForwardUpgradeAllowlist(t *testing.T) {
 		}
 	})
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func assertNoPortalHeaders(t *testing.T, label string, h http.Header) {
+	t.Helper()
+	for k, v := range h {
+		if isPortalHeader(k) {
+			t.Errorf("%s leaked internal header %q = %v", label, k, v)
+		}
+	}
+}
+
+func TestForwardStripsPortalHeaders(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/normal":
+			w.Header().Add("X-Service-Portal-Cache", "hit-l1")
+			w.Header().Add("X-Service-Portal-Cache", "extra")
+			w.Header().Set("X-SERVICE-PORTAL-META", "internal")
+			w.Header().Set("X-Service-Portal", "no-dash")
+			w.Header().Set("X-Ordinary", "keep-me")
+			_, _ = w.Write([]byte("ok"))
+		case "/trailers-mixed":
+			w.Header().Add("Trailer", "X-Service-Portal-Cache, x-service-portal-extra, X-Normal-Trailer")
+			_, _ = w.Write([]byte("streamed"))
+			w.Header().Set("X-Service-Portal-Cache", "miss")
+			w.Header().Set("x-service-portal-extra", "secret")
+			w.Header().Set("X-Normal-Trailer", "keep-trailer")
+		case "/trailers-only-portal":
+			w.Header().Add("Trailer", "X-Service-Portal-Cache")
+			_, _ = w.Write([]byte("only-portal"))
+			w.Header().Set("X-Service-Portal-Cache", "hit")
+		case "/upgrade":
+			conn, brw, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			defer conn.Close()
+			_, _ = io.WriteString(brw, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
+				"X-Service-Portal-Cache: bypass\r\nx-service-portal-meta: secret\r\nX-Ordinary: keep-upgrade\r\n\r\nhello\n")
+			_ = brw.Flush()
+		}
+	}))
+	defer backend.Close()
+	backendURL, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	proxySrv := httptest.NewServer(&HTTPProxy{TargetURL: backendURL, Transport: backend.Client().Transport})
+	defer proxySrv.Close()
+
+	t.Run("standard response headers", func(t *testing.T) {
+		resp, err := proxySrv.Client().Get(proxySrv.URL + "/normal")
+		if err != nil {
+			t.Fatalf("GET /normal: %v", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+			t.Fatalf("got status %d body %q, want 200 ok", resp.StatusCode, string(body))
+		}
+		assertNoPortalHeaders(t, "response header", resp.Header)
+		if got := resp.Header.Get("X-Ordinary"); got != "keep-me" {
+			t.Errorf("X-Ordinary = %q, want keep-me", got)
+		}
+		if got := resp.Header.Get("X-Service-Portal"); got != "no-dash" {
+			t.Errorf("X-Service-Portal = %q, want no-dash", got)
+		}
+	})
+
+	t.Run("non-canonical header and trailer keys", func(t *testing.T) {
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"x-service-portal-lower": {"secret"}, "X-Ordinary": {"keep"}},
+				Body:       io.NopCloser(strings.NewReader("body")),
+				Trailer:    http.Header{"x-service-portal-trailer": {"secret-t"}, "X-Normal-Trailer": {"keep-t"}},
+			}, nil
+		})
+		rec := httptest.NewRecorder()
+		Forward(rec, httptest.NewRequest(http.MethodGet, "http://example.com/", nil), rt)
+		res := rec.Result()
+		defer res.Body.Close()
+		assertNoPortalHeaders(t, "response header", res.Header)
+		assertNoPortalHeaders(t, "response trailer", res.Trailer)
+		if got := res.Header.Get("X-Ordinary"); got != "keep" {
+			t.Errorf("X-Ordinary = %q, want keep", got)
+		}
+		if got := res.Header.Get("Trailer"); got != "X-Normal-Trailer" {
+			t.Errorf("Trailer = %q, want X-Normal-Trailer", got)
+		}
+		if got := res.Trailer.Get("X-Normal-Trailer"); got != "keep-t" {
+			t.Errorf("X-Normal-Trailer = %q, want keep-t", got)
+		}
+	})
+
+	t.Run("trailers with ordinary and portal keys", func(t *testing.T) {
+		resp, err := proxySrv.Client().Get(proxySrv.URL + "/trailers-mixed")
+		if err != nil {
+			t.Fatalf("GET /trailers-mixed: %v", err)
+		}
+		defer resp.Body.Close()
+		// Before reading body, resp.Trailer holds the keys announced in the Trailer header.
+		assertNoPortalHeaders(t, "announced trailer", resp.Trailer)
+		if _, ok := resp.Trailer["X-Normal-Trailer"]; !ok {
+			t.Errorf("expected X-Normal-Trailer in announced trailers, got %v", resp.Trailer)
+		}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || string(body) != "streamed" {
+			t.Fatalf("body = %q (err=%v), want streamed", string(body), err)
+		}
+		assertNoPortalHeaders(t, "response trailer", resp.Trailer)
+		if got := resp.Trailer.Get("X-Normal-Trailer"); got != "keep-trailer" {
+			t.Errorf("X-Normal-Trailer = %q, want keep-trailer", got)
+		}
+	})
+
+	t.Run("trailers with only portal keys", func(t *testing.T) {
+		client := proxySrv.Client()
+		for i := range 2 {
+			resp, err := client.Get(proxySrv.URL + "/trailers-only-portal")
+			if err != nil {
+				t.Fatalf("req %d: %v", i, err)
+			}
+			if len(resp.Trailer) != 0 || resp.Header.Get("Trailer") != "" {
+				t.Errorf("req %d: unexpected trailers=%v Trailer=%q", i, resp.Trailer, resp.Header.Get("Trailer"))
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil || string(body) != "only-portal" {
+				t.Fatalf("req %d: body = %q (err=%v), want only-portal", i, string(body), err)
+			}
+			assertNoPortalHeaders(t, "response trailer", resp.Trailer)
+		}
+	})
+
+	t.Run("101 upgrade response", func(t *testing.T) {
+		conn, err := net.Dial("tcp", proxySrv.Listener.Addr().String())
+		if err != nil {
+			t.Fatalf("net.Dial: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+		if _, err := io.WriteString(conn, "GET /upgrade HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("status = %d, want 101", resp.StatusCode)
+		}
+		assertNoPortalHeaders(t, "upgrade response header", resp.Header)
+		if got := resp.Header.Get("X-Ordinary"); got != "keep-upgrade" {
+			t.Errorf("X-Ordinary = %q, want keep-upgrade", got)
+		}
+		if line, err := br.ReadString('\n'); err != nil || line != "hello\n" {
+			t.Errorf("stream data = %q (err=%v), want hello\\n", line, err)
+		}
+	})
+}
