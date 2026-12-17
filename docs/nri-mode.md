@@ -188,12 +188,14 @@ In contrast, once a policy is bound, requests for unlisted hostnames outside tha
 To prevent opted-in pods from running unintercepted on nodes where the node agent is not yet ready:
 1. Taint nodes: `kubectl taint nodes --all service-portal.gke.io/uninitialized:NoSchedule`
 2. Opted-in pods do not tolerate the taint and stay `Pending`.
-3. `portal-node-agent` specifies a matching toleration in `k8s/node-agent.yaml` (`service-portal.gke.io/uninitialized:NoSchedule`) and schedules.
+3. `portal-node-agent` specifies a broad `operator: Exists` toleration in `k8s/node-agent.yaml`, so it schedules onto nodes carrying `service-portal.gke.io/uninitialized:NoSchedule` as well as dedicated tainted worker pools (such as Kata, DinD, or GPU node pools).
 4. Once the DaemonSet is `Ready`, remove the taint:
    ```bash
    kubectl taint nodes --all service-portal.gke.io/uninitialized-
    ```
 **What you see**: The pending workload pod schedules, transitions to `Running`, and is intercepted by NRI.
+
+> **Note**: Because `portal-node-agent` tolerates all taints, it also schedules onto control-plane nodes when they are present (which is required on single-node KinD clusters). On self-managed multi-node clusters where control-plane nodes do not have NRI enabled, patch the DaemonSet with a `nodeAffinity` excluding `node-role.kubernetes.io/control-plane` (`operator: DoesNotExist`).
 
 ---
 

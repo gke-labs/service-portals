@@ -127,10 +127,11 @@ spec:
         app: portal-node-agent
     spec:
       serviceAccountName: portal-node-agent
+      # Tolerate all node taints so the node agent schedules onto dedicated tainted
+      # worker pools (e.g. Kata, DinD, GPU) as well as nodes carrying the
+      # service-portal.gke.io/uninitialized:NoSchedule readiness taint gate.
       tolerations:
-      - key: "service-portal.gke.io/uninitialized"
-        operator: "Exists"
-        effect: "NoSchedule"
+      - operator: Exists
       dnsPolicy: ClusterFirstWithHostNet
       hostNetwork: true
       initContainers:
