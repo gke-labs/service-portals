@@ -1356,6 +1356,7 @@ type ControllerMessage struct {
 	//
 	//	*ControllerMessage_Push
 	//	*ControllerMessage_Get
+	//	*ControllerMessage_NamespaceDefault
 	Payload       isControllerMessage_Payload `protobuf_oneof:"payload"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1416,6 +1417,15 @@ func (x *ControllerMessage) GetGet() *ControllerGet {
 	return nil
 }
 
+func (x *ControllerMessage) GetNamespaceDefault() *NamespaceDefaultUpdate {
+	if x != nil {
+		if x, ok := x.Payload.(*ControllerMessage_NamespaceDefault); ok {
+			return x.NamespaceDefault
+		}
+	}
+	return nil
+}
+
 type isControllerMessage_Payload interface {
 	isControllerMessage_Payload()
 }
@@ -1431,9 +1441,395 @@ type ControllerMessage_Get struct {
 	Get *ControllerGet `protobuf:"bytes,2,opt,name=get,proto3,oneof"`
 }
 
+type ControllerMessage_NamespaceDefault struct {
+	// A per-namespace default egress policy update delivered to the node.
+	NamespaceDefault *NamespaceDefaultUpdate `protobuf:"bytes,3,opt,name=namespace_default,json=namespaceDefault,proto3,oneof"`
+}
+
 func (*ControllerMessage_Push) isControllerMessage_Payload() {}
 
 func (*ControllerMessage_Get) isControllerMessage_Payload() {}
+
+func (*ControllerMessage_NamespaceDefault) isControllerMessage_Payload() {}
+
+// NamespaceDefaultUpdate delivers a per-namespace default policy set or deletion to a node.
+type NamespaceDefaultUpdate struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Namespace string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	// Types that are valid to be assigned to Action:
+	//
+	//	*NamespaceDefaultUpdate_Policy
+	//	*NamespaceDefaultUpdate_Delete
+	Action        isNamespaceDefaultUpdate_Action `protobuf_oneof:"action"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NamespaceDefaultUpdate) Reset() {
+	*x = NamespaceDefaultUpdate{}
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NamespaceDefaultUpdate) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NamespaceDefaultUpdate) ProtoMessage() {}
+
+func (x *NamespaceDefaultUpdate) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NamespaceDefaultUpdate.ProtoReflect.Descriptor instead.
+func (*NamespaceDefaultUpdate) Descriptor() ([]byte, []int) {
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *NamespaceDefaultUpdate) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
+	}
+	return ""
+}
+
+func (x *NamespaceDefaultUpdate) GetAction() isNamespaceDefaultUpdate_Action {
+	if x != nil {
+		return x.Action
+	}
+	return nil
+}
+
+func (x *NamespaceDefaultUpdate) GetPolicy() *EgressPolicy {
+	if x != nil {
+		if x, ok := x.Action.(*NamespaceDefaultUpdate_Policy); ok {
+			return x.Policy
+		}
+	}
+	return nil
+}
+
+func (x *NamespaceDefaultUpdate) GetDelete() bool {
+	if x != nil {
+		if x, ok := x.Action.(*NamespaceDefaultUpdate_Delete); ok {
+			return x.Delete
+		}
+	}
+	return false
+}
+
+type isNamespaceDefaultUpdate_Action interface {
+	isNamespaceDefaultUpdate_Action()
+}
+
+type NamespaceDefaultUpdate_Policy struct {
+	Policy *EgressPolicy `protobuf:"bytes,2,opt,name=policy,proto3,oneof"`
+}
+
+type NamespaceDefaultUpdate_Delete struct {
+	Delete bool `protobuf:"varint,3,opt,name=delete,proto3,oneof"`
+}
+
+func (*NamespaceDefaultUpdate_Policy) isNamespaceDefaultUpdate_Action() {}
+
+func (*NamespaceDefaultUpdate_Delete) isNamespaceDefaultUpdate_Action() {}
+
+type SetNamespaceDefaultPolicyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Namespace     string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	Policy        *EgressPolicy          `protobuf:"bytes,2,opt,name=policy,proto3" json:"policy,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetNamespaceDefaultPolicyRequest) Reset() {
+	*x = SetNamespaceDefaultPolicyRequest{}
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetNamespaceDefaultPolicyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetNamespaceDefaultPolicyRequest) ProtoMessage() {}
+
+func (x *SetNamespaceDefaultPolicyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetNamespaceDefaultPolicyRequest.ProtoReflect.Descriptor instead.
+func (*SetNamespaceDefaultPolicyRequest) Descriptor() ([]byte, []int) {
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *SetNamespaceDefaultPolicyRequest) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
+	}
+	return ""
+}
+
+func (x *SetNamespaceDefaultPolicyRequest) GetPolicy() *EgressPolicy {
+	if x != nil {
+		return x.Policy
+	}
+	return nil
+}
+
+type SetNamespaceDefaultPolicyResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Namespace     string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetNamespaceDefaultPolicyResponse) Reset() {
+	*x = SetNamespaceDefaultPolicyResponse{}
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetNamespaceDefaultPolicyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetNamespaceDefaultPolicyResponse) ProtoMessage() {}
+
+func (x *SetNamespaceDefaultPolicyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetNamespaceDefaultPolicyResponse.ProtoReflect.Descriptor instead.
+func (*SetNamespaceDefaultPolicyResponse) Descriptor() ([]byte, []int) {
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *SetNamespaceDefaultPolicyResponse) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
+	}
+	return ""
+}
+
+type GetNamespaceDefaultPolicyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Namespace     string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetNamespaceDefaultPolicyRequest) Reset() {
+	*x = GetNamespaceDefaultPolicyRequest{}
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetNamespaceDefaultPolicyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetNamespaceDefaultPolicyRequest) ProtoMessage() {}
+
+func (x *GetNamespaceDefaultPolicyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetNamespaceDefaultPolicyRequest.ProtoReflect.Descriptor instead.
+func (*GetNamespaceDefaultPolicyRequest) Descriptor() ([]byte, []int) {
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *GetNamespaceDefaultPolicyRequest) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
+	}
+	return ""
+}
+
+type GetNamespaceDefaultPolicyResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Namespace     string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	Found         bool                   `protobuf:"varint,2,opt,name=found,proto3" json:"found,omitempty"`
+	Policy        *EgressPolicy          `protobuf:"bytes,3,opt,name=policy,proto3" json:"policy,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetNamespaceDefaultPolicyResponse) Reset() {
+	*x = GetNamespaceDefaultPolicyResponse{}
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetNamespaceDefaultPolicyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetNamespaceDefaultPolicyResponse) ProtoMessage() {}
+
+func (x *GetNamespaceDefaultPolicyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetNamespaceDefaultPolicyResponse.ProtoReflect.Descriptor instead.
+func (*GetNamespaceDefaultPolicyResponse) Descriptor() ([]byte, []int) {
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *GetNamespaceDefaultPolicyResponse) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
+	}
+	return ""
+}
+
+func (x *GetNamespaceDefaultPolicyResponse) GetFound() bool {
+	if x != nil {
+		return x.Found
+	}
+	return false
+}
+
+func (x *GetNamespaceDefaultPolicyResponse) GetPolicy() *EgressPolicy {
+	if x != nil {
+		return x.Policy
+	}
+	return nil
+}
+
+type DeleteNamespaceDefaultPolicyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Namespace     string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteNamespaceDefaultPolicyRequest) Reset() {
+	*x = DeleteNamespaceDefaultPolicyRequest{}
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteNamespaceDefaultPolicyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteNamespaceDefaultPolicyRequest) ProtoMessage() {}
+
+func (x *DeleteNamespaceDefaultPolicyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteNamespaceDefaultPolicyRequest.ProtoReflect.Descriptor instead.
+func (*DeleteNamespaceDefaultPolicyRequest) Descriptor() ([]byte, []int) {
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *DeleteNamespaceDefaultPolicyRequest) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
+	}
+	return ""
+}
+
+type DeleteNamespaceDefaultPolicyResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Namespace     string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteNamespaceDefaultPolicyResponse) Reset() {
+	*x = DeleteNamespaceDefaultPolicyResponse{}
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteNamespaceDefaultPolicyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteNamespaceDefaultPolicyResponse) ProtoMessage() {}
+
+func (x *DeleteNamespaceDefaultPolicyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteNamespaceDefaultPolicyResponse.ProtoReflect.Descriptor instead.
+func (*DeleteNamespaceDefaultPolicyResponse) Descriptor() ([]byte, []int) {
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *DeleteNamespaceDefaultPolicyResponse) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
+	}
+	return ""
+}
 
 // ControllerGet queries the node agent for the current binding state of a pod.
 type ControllerGet struct {
@@ -1446,7 +1842,7 @@ type ControllerGet struct {
 
 func (x *ControllerGet) Reset() {
 	*x = ControllerGet{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[17]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1458,7 +1854,7 @@ func (x *ControllerGet) String() string {
 func (*ControllerGet) ProtoMessage() {}
 
 func (x *ControllerGet) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[17]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1471,7 +1867,7 @@ func (x *ControllerGet) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControllerGet.ProtoReflect.Descriptor instead.
 func (*ControllerGet) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{17}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *ControllerGet) GetRequestId() string {
@@ -1509,7 +1905,7 @@ type ControllerPush struct {
 
 func (x *ControllerPush) Reset() {
 	*x = ControllerPush{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[18]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1521,7 +1917,7 @@ func (x *ControllerPush) String() string {
 func (*ControllerPush) ProtoMessage() {}
 
 func (x *ControllerPush) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[18]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1534,7 +1930,7 @@ func (x *ControllerPush) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControllerPush.ProtoReflect.Descriptor instead.
 func (*ControllerPush) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{18}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *ControllerPush) GetPushId() string {
@@ -1631,7 +2027,7 @@ type StoredBinding struct {
 
 func (x *StoredBinding) Reset() {
 	*x = StoredBinding{}
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[19]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1643,7 +2039,7 @@ func (x *StoredBinding) String() string {
 func (*StoredBinding) ProtoMessage() {}
 
 func (x *StoredBinding) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_portals_v1_bind_proto_msgTypes[19]
+	mi := &file_pkg_portals_v1_bind_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1656,7 +2052,7 @@ func (x *StoredBinding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StoredBinding.ProtoReflect.Descriptor instead.
 func (*StoredBinding) Descriptor() ([]byte, []int) {
-	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{19}
+	return file_pkg_portals_v1_bind_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *StoredBinding) GetPodUid() string {
@@ -1803,11 +2199,32 @@ const file_pkg_portals_v1_bind_proto_rawDesc = "" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x123\n" +
 	"\bresponse\x18\x02 \x01(\v2\x17.portals.v1.GetResponseR\bresponse\x12\x14\n" +
-	"\x05error\x18\x03 \x01(\tR\x05error\"\x7f\n" +
+	"\x05error\x18\x03 \x01(\tR\x05error\"\xd2\x01\n" +
 	"\x11ControllerMessage\x120\n" +
 	"\x04push\x18\x01 \x01(\v2\x1a.portals.v1.ControllerPushH\x00R\x04push\x12-\n" +
-	"\x03get\x18\x02 \x01(\v2\x19.portals.v1.ControllerGetH\x00R\x03getB\t\n" +
-	"\apayload\"G\n" +
+	"\x03get\x18\x02 \x01(\v2\x19.portals.v1.ControllerGetH\x00R\x03get\x12Q\n" +
+	"\x11namespace_default\x18\x03 \x01(\v2\".portals.v1.NamespaceDefaultUpdateH\x00R\x10namespaceDefaultB\t\n" +
+	"\apayload\"\x8e\x01\n" +
+	"\x16NamespaceDefaultUpdate\x12\x1c\n" +
+	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x122\n" +
+	"\x06policy\x18\x02 \x01(\v2\x18.portals.v1.EgressPolicyH\x00R\x06policy\x12\x18\n" +
+	"\x06delete\x18\x03 \x01(\bH\x00R\x06deleteB\b\n" +
+	"\x06action\"r\n" +
+	" SetNamespaceDefaultPolicyRequest\x12\x1c\n" +
+	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x120\n" +
+	"\x06policy\x18\x02 \x01(\v2\x18.portals.v1.EgressPolicyR\x06policy\"A\n" +
+	"!SetNamespaceDefaultPolicyResponse\x12\x1c\n" +
+	"\tnamespace\x18\x01 \x01(\tR\tnamespace\"@\n" +
+	" GetNamespaceDefaultPolicyRequest\x12\x1c\n" +
+	"\tnamespace\x18\x01 \x01(\tR\tnamespace\"\x89\x01\n" +
+	"!GetNamespaceDefaultPolicyResponse\x12\x1c\n" +
+	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12\x14\n" +
+	"\x05found\x18\x02 \x01(\bR\x05found\x120\n" +
+	"\x06policy\x18\x03 \x01(\v2\x18.portals.v1.EgressPolicyR\x06policy\"C\n" +
+	"#DeleteNamespaceDefaultPolicyRequest\x12\x1c\n" +
+	"\tnamespace\x18\x01 \x01(\tR\tnamespace\"D\n" +
+	"$DeleteNamespaceDefaultPolicyResponse\x12\x1c\n" +
+	"\tnamespace\x18\x01 \x01(\tR\tnamespace\"G\n" +
 	"\rControllerGet\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x17\n" +
@@ -1832,12 +2249,15 @@ const file_pkg_portals_v1_bind_proto_rawDesc = "" +
 	"\x1dACCEPTANCE_STATUS_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aACCEPTANCE_STATUS_ACCEPTED\x10\x01\x12\x1d\n" +
 	"\x19ACCEPTANCE_STATUS_PENDING\x10\x02\x12\x1d\n" +
-	"\x19ACCEPTANCE_STATUS_REFUSED\x10\x032\x8e\x02\n" +
+	"\x19ACCEPTANCE_STATUS_REFUSED\x10\x032\x86\x05\n" +
 	"\x0ePodBindService\x127\n" +
 	"\x04Bind\x12\x15.portals.v1.PodPolicy\x1a\x18.portals.v1.BindResponse\x12J\n" +
 	"\rInjectSecrets\x12\x16.portals.v1.PodSecrets\x1a!.portals.v1.InjectSecretsResponse\x12?\n" +
 	"\x06Unbind\x12\x19.portals.v1.UnbindRequest\x1a\x1a.portals.v1.UnbindResponse\x126\n" +
-	"\x03Get\x12\x16.portals.v1.GetRequest\x1a\x17.portals.v1.GetResponse2Y\n" +
+	"\x03Get\x12\x16.portals.v1.GetRequest\x1a\x17.portals.v1.GetResponse\x12x\n" +
+	"\x19SetNamespaceDefaultPolicy\x12,.portals.v1.SetNamespaceDefaultPolicyRequest\x1a-.portals.v1.SetNamespaceDefaultPolicyResponse\x12x\n" +
+	"\x19GetNamespaceDefaultPolicy\x12,.portals.v1.GetNamespaceDefaultPolicyRequest\x1a-.portals.v1.GetNamespaceDefaultPolicyResponse\x12\x81\x01\n" +
+	"\x1cDeleteNamespaceDefaultPolicy\x12/.portals.v1.DeleteNamespaceDefaultPolicyRequest\x1a0.portals.v1.DeleteNamespaceDefaultPolicyResponse2Y\n" +
 	"\x11NodeStreamService\x12D\n" +
 	"\x06Stream\x12\x17.portals.v1.NodeMessage\x1a\x1d.portals.v1.ControllerMessage(\x010\x01B>Z<github.com/gke-labs/service-portals/pkg/portals/v1;portalsv1b\x06proto3"
 
@@ -1854,83 +2274,100 @@ func file_pkg_portals_v1_bind_proto_rawDescGZIP() []byte {
 }
 
 var file_pkg_portals_v1_bind_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_pkg_portals_v1_bind_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
+var file_pkg_portals_v1_bind_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
 var file_pkg_portals_v1_bind_proto_goTypes = []any{
-	(AcceptanceStatus)(0),         // 0: portals.v1.AcceptanceStatus
-	(*PodPolicy)(nil),             // 1: portals.v1.PodPolicy
-	(*SecretMetadata)(nil),        // 2: portals.v1.SecretMetadata
-	(*Secret)(nil),                // 3: portals.v1.Secret
-	(*PodSecrets)(nil),            // 4: portals.v1.PodSecrets
-	(*BindRequest)(nil),           // 5: portals.v1.BindRequest
-	(*BindResponse)(nil),          // 6: portals.v1.BindResponse
-	(*InjectSecretsResponse)(nil), // 7: portals.v1.InjectSecretsResponse
-	(*UnbindRequest)(nil),         // 8: portals.v1.UnbindRequest
-	(*UnbindResponse)(nil),        // 9: portals.v1.UnbindResponse
-	(*GetRequest)(nil),            // 10: portals.v1.GetRequest
-	(*GetResponse)(nil),           // 11: portals.v1.GetResponse
-	(*NodeMessage)(nil),           // 12: portals.v1.NodeMessage
-	(*PodDeclaration)(nil),        // 13: portals.v1.PodDeclaration
-	(*PodUpdate)(nil),             // 14: portals.v1.PodUpdate
-	(*PushAnswer)(nil),            // 15: portals.v1.PushAnswer
-	(*GetAnswer)(nil),             // 16: portals.v1.GetAnswer
-	(*ControllerMessage)(nil),     // 17: portals.v1.ControllerMessage
-	(*ControllerGet)(nil),         // 18: portals.v1.ControllerGet
-	(*ControllerPush)(nil),        // 19: portals.v1.ControllerPush
-	(*StoredBinding)(nil),         // 20: portals.v1.StoredBinding
-	nil,                           // 21: portals.v1.SecretMetadata.AnnotationsEntry
-	nil,                           // 22: portals.v1.PodSecrets.SecretsEntry
-	nil,                           // 23: portals.v1.BindRequest.SecretsEntry
-	nil,                           // 24: portals.v1.GetResponse.SecretMetadataEntry
-	nil,                           // 25: portals.v1.StoredBinding.SecretsEntry
-	(*EgressPolicy)(nil),          // 26: portals.v1.EgressPolicy
-	(*timestamppb.Timestamp)(nil), // 27: google.protobuf.Timestamp
+	(AcceptanceStatus)(0),                        // 0: portals.v1.AcceptanceStatus
+	(*PodPolicy)(nil),                            // 1: portals.v1.PodPolicy
+	(*SecretMetadata)(nil),                       // 2: portals.v1.SecretMetadata
+	(*Secret)(nil),                               // 3: portals.v1.Secret
+	(*PodSecrets)(nil),                           // 4: portals.v1.PodSecrets
+	(*BindRequest)(nil),                          // 5: portals.v1.BindRequest
+	(*BindResponse)(nil),                         // 6: portals.v1.BindResponse
+	(*InjectSecretsResponse)(nil),                // 7: portals.v1.InjectSecretsResponse
+	(*UnbindRequest)(nil),                        // 8: portals.v1.UnbindRequest
+	(*UnbindResponse)(nil),                       // 9: portals.v1.UnbindResponse
+	(*GetRequest)(nil),                           // 10: portals.v1.GetRequest
+	(*GetResponse)(nil),                          // 11: portals.v1.GetResponse
+	(*NodeMessage)(nil),                          // 12: portals.v1.NodeMessage
+	(*PodDeclaration)(nil),                       // 13: portals.v1.PodDeclaration
+	(*PodUpdate)(nil),                            // 14: portals.v1.PodUpdate
+	(*PushAnswer)(nil),                           // 15: portals.v1.PushAnswer
+	(*GetAnswer)(nil),                            // 16: portals.v1.GetAnswer
+	(*ControllerMessage)(nil),                    // 17: portals.v1.ControllerMessage
+	(*NamespaceDefaultUpdate)(nil),               // 18: portals.v1.NamespaceDefaultUpdate
+	(*SetNamespaceDefaultPolicyRequest)(nil),     // 19: portals.v1.SetNamespaceDefaultPolicyRequest
+	(*SetNamespaceDefaultPolicyResponse)(nil),    // 20: portals.v1.SetNamespaceDefaultPolicyResponse
+	(*GetNamespaceDefaultPolicyRequest)(nil),     // 21: portals.v1.GetNamespaceDefaultPolicyRequest
+	(*GetNamespaceDefaultPolicyResponse)(nil),    // 22: portals.v1.GetNamespaceDefaultPolicyResponse
+	(*DeleteNamespaceDefaultPolicyRequest)(nil),  // 23: portals.v1.DeleteNamespaceDefaultPolicyRequest
+	(*DeleteNamespaceDefaultPolicyResponse)(nil), // 24: portals.v1.DeleteNamespaceDefaultPolicyResponse
+	(*ControllerGet)(nil),                        // 25: portals.v1.ControllerGet
+	(*ControllerPush)(nil),                       // 26: portals.v1.ControllerPush
+	(*StoredBinding)(nil),                        // 27: portals.v1.StoredBinding
+	nil,                                          // 28: portals.v1.SecretMetadata.AnnotationsEntry
+	nil,                                          // 29: portals.v1.PodSecrets.SecretsEntry
+	nil,                                          // 30: portals.v1.BindRequest.SecretsEntry
+	nil,                                          // 31: portals.v1.GetResponse.SecretMetadataEntry
+	nil,                                          // 32: portals.v1.StoredBinding.SecretsEntry
+	(*EgressPolicy)(nil),                         // 33: portals.v1.EgressPolicy
+	(*timestamppb.Timestamp)(nil),                // 34: google.protobuf.Timestamp
 }
 var file_pkg_portals_v1_bind_proto_depIdxs = []int32{
-	26, // 0: portals.v1.PodPolicy.policy:type_name -> portals.v1.EgressPolicy
-	27, // 1: portals.v1.SecretMetadata.expires_at:type_name -> google.protobuf.Timestamp
-	21, // 2: portals.v1.SecretMetadata.annotations:type_name -> portals.v1.SecretMetadata.AnnotationsEntry
+	33, // 0: portals.v1.PodPolicy.policy:type_name -> portals.v1.EgressPolicy
+	34, // 1: portals.v1.SecretMetadata.expires_at:type_name -> google.protobuf.Timestamp
+	28, // 2: portals.v1.SecretMetadata.annotations:type_name -> portals.v1.SecretMetadata.AnnotationsEntry
 	2,  // 3: portals.v1.Secret.metadata:type_name -> portals.v1.SecretMetadata
-	22, // 4: portals.v1.PodSecrets.secrets:type_name -> portals.v1.PodSecrets.SecretsEntry
-	26, // 5: portals.v1.BindRequest.policy:type_name -> portals.v1.EgressPolicy
-	23, // 6: portals.v1.BindRequest.secrets:type_name -> portals.v1.BindRequest.SecretsEntry
+	29, // 4: portals.v1.PodSecrets.secrets:type_name -> portals.v1.PodSecrets.SecretsEntry
+	33, // 5: portals.v1.BindRequest.policy:type_name -> portals.v1.EgressPolicy
+	30, // 6: portals.v1.BindRequest.secrets:type_name -> portals.v1.BindRequest.SecretsEntry
 	0,  // 7: portals.v1.BindResponse.status:type_name -> portals.v1.AcceptanceStatus
 	0,  // 8: portals.v1.InjectSecretsResponse.status:type_name -> portals.v1.AcceptanceStatus
 	0,  // 9: portals.v1.UnbindResponse.status:type_name -> portals.v1.AcceptanceStatus
-	26, // 10: portals.v1.GetResponse.policy:type_name -> portals.v1.EgressPolicy
+	33, // 10: portals.v1.GetResponse.policy:type_name -> portals.v1.EgressPolicy
 	0,  // 11: portals.v1.GetResponse.status:type_name -> portals.v1.AcceptanceStatus
-	24, // 12: portals.v1.GetResponse.secret_metadata:type_name -> portals.v1.GetResponse.SecretMetadataEntry
+	31, // 12: portals.v1.GetResponse.secret_metadata:type_name -> portals.v1.GetResponse.SecretMetadataEntry
 	13, // 13: portals.v1.NodeMessage.declaration:type_name -> portals.v1.PodDeclaration
 	14, // 14: portals.v1.NodeMessage.update:type_name -> portals.v1.PodUpdate
 	15, // 15: portals.v1.NodeMessage.answer:type_name -> portals.v1.PushAnswer
 	16, // 16: portals.v1.NodeMessage.get_answer:type_name -> portals.v1.GetAnswer
 	0,  // 17: portals.v1.PushAnswer.status:type_name -> portals.v1.AcceptanceStatus
 	11, // 18: portals.v1.GetAnswer.response:type_name -> portals.v1.GetResponse
-	19, // 19: portals.v1.ControllerMessage.push:type_name -> portals.v1.ControllerPush
-	18, // 20: portals.v1.ControllerMessage.get:type_name -> portals.v1.ControllerGet
-	1,  // 21: portals.v1.ControllerPush.policy:type_name -> portals.v1.PodPolicy
-	4,  // 22: portals.v1.ControllerPush.secrets:type_name -> portals.v1.PodSecrets
-	8,  // 23: portals.v1.ControllerPush.unbind:type_name -> portals.v1.UnbindRequest
-	26, // 24: portals.v1.StoredBinding.policy:type_name -> portals.v1.EgressPolicy
-	25, // 25: portals.v1.StoredBinding.secrets:type_name -> portals.v1.StoredBinding.SecretsEntry
-	3,  // 26: portals.v1.PodSecrets.SecretsEntry.value:type_name -> portals.v1.Secret
-	3,  // 27: portals.v1.BindRequest.SecretsEntry.value:type_name -> portals.v1.Secret
-	2,  // 28: portals.v1.GetResponse.SecretMetadataEntry.value:type_name -> portals.v1.SecretMetadata
-	3,  // 29: portals.v1.StoredBinding.SecretsEntry.value:type_name -> portals.v1.Secret
-	1,  // 30: portals.v1.PodBindService.Bind:input_type -> portals.v1.PodPolicy
-	4,  // 31: portals.v1.PodBindService.InjectSecrets:input_type -> portals.v1.PodSecrets
-	8,  // 32: portals.v1.PodBindService.Unbind:input_type -> portals.v1.UnbindRequest
-	10, // 33: portals.v1.PodBindService.Get:input_type -> portals.v1.GetRequest
-	12, // 34: portals.v1.NodeStreamService.Stream:input_type -> portals.v1.NodeMessage
-	6,  // 35: portals.v1.PodBindService.Bind:output_type -> portals.v1.BindResponse
-	7,  // 36: portals.v1.PodBindService.InjectSecrets:output_type -> portals.v1.InjectSecretsResponse
-	9,  // 37: portals.v1.PodBindService.Unbind:output_type -> portals.v1.UnbindResponse
-	11, // 38: portals.v1.PodBindService.Get:output_type -> portals.v1.GetResponse
-	17, // 39: portals.v1.NodeStreamService.Stream:output_type -> portals.v1.ControllerMessage
-	35, // [35:40] is the sub-list for method output_type
-	30, // [30:35] is the sub-list for method input_type
-	30, // [30:30] is the sub-list for extension type_name
-	30, // [30:30] is the sub-list for extension extendee
-	0,  // [0:30] is the sub-list for field type_name
+	26, // 19: portals.v1.ControllerMessage.push:type_name -> portals.v1.ControllerPush
+	25, // 20: portals.v1.ControllerMessage.get:type_name -> portals.v1.ControllerGet
+	18, // 21: portals.v1.ControllerMessage.namespace_default:type_name -> portals.v1.NamespaceDefaultUpdate
+	33, // 22: portals.v1.NamespaceDefaultUpdate.policy:type_name -> portals.v1.EgressPolicy
+	33, // 23: portals.v1.SetNamespaceDefaultPolicyRequest.policy:type_name -> portals.v1.EgressPolicy
+	33, // 24: portals.v1.GetNamespaceDefaultPolicyResponse.policy:type_name -> portals.v1.EgressPolicy
+	1,  // 25: portals.v1.ControllerPush.policy:type_name -> portals.v1.PodPolicy
+	4,  // 26: portals.v1.ControllerPush.secrets:type_name -> portals.v1.PodSecrets
+	8,  // 27: portals.v1.ControllerPush.unbind:type_name -> portals.v1.UnbindRequest
+	33, // 28: portals.v1.StoredBinding.policy:type_name -> portals.v1.EgressPolicy
+	32, // 29: portals.v1.StoredBinding.secrets:type_name -> portals.v1.StoredBinding.SecretsEntry
+	3,  // 30: portals.v1.PodSecrets.SecretsEntry.value:type_name -> portals.v1.Secret
+	3,  // 31: portals.v1.BindRequest.SecretsEntry.value:type_name -> portals.v1.Secret
+	2,  // 32: portals.v1.GetResponse.SecretMetadataEntry.value:type_name -> portals.v1.SecretMetadata
+	3,  // 33: portals.v1.StoredBinding.SecretsEntry.value:type_name -> portals.v1.Secret
+	1,  // 34: portals.v1.PodBindService.Bind:input_type -> portals.v1.PodPolicy
+	4,  // 35: portals.v1.PodBindService.InjectSecrets:input_type -> portals.v1.PodSecrets
+	8,  // 36: portals.v1.PodBindService.Unbind:input_type -> portals.v1.UnbindRequest
+	10, // 37: portals.v1.PodBindService.Get:input_type -> portals.v1.GetRequest
+	19, // 38: portals.v1.PodBindService.SetNamespaceDefaultPolicy:input_type -> portals.v1.SetNamespaceDefaultPolicyRequest
+	21, // 39: portals.v1.PodBindService.GetNamespaceDefaultPolicy:input_type -> portals.v1.GetNamespaceDefaultPolicyRequest
+	23, // 40: portals.v1.PodBindService.DeleteNamespaceDefaultPolicy:input_type -> portals.v1.DeleteNamespaceDefaultPolicyRequest
+	12, // 41: portals.v1.NodeStreamService.Stream:input_type -> portals.v1.NodeMessage
+	6,  // 42: portals.v1.PodBindService.Bind:output_type -> portals.v1.BindResponse
+	7,  // 43: portals.v1.PodBindService.InjectSecrets:output_type -> portals.v1.InjectSecretsResponse
+	9,  // 44: portals.v1.PodBindService.Unbind:output_type -> portals.v1.UnbindResponse
+	11, // 45: portals.v1.PodBindService.Get:output_type -> portals.v1.GetResponse
+	20, // 46: portals.v1.PodBindService.SetNamespaceDefaultPolicy:output_type -> portals.v1.SetNamespaceDefaultPolicyResponse
+	22, // 47: portals.v1.PodBindService.GetNamespaceDefaultPolicy:output_type -> portals.v1.GetNamespaceDefaultPolicyResponse
+	24, // 48: portals.v1.PodBindService.DeleteNamespaceDefaultPolicy:output_type -> portals.v1.DeleteNamespaceDefaultPolicyResponse
+	17, // 49: portals.v1.NodeStreamService.Stream:output_type -> portals.v1.ControllerMessage
+	42, // [42:50] is the sub-list for method output_type
+	34, // [34:42] is the sub-list for method input_type
+	34, // [34:34] is the sub-list for extension type_name
+	34, // [34:34] is the sub-list for extension extendee
+	0,  // [0:34] is the sub-list for field type_name
 }
 
 func init() { file_pkg_portals_v1_bind_proto_init() }
@@ -1948,8 +2385,13 @@ func file_pkg_portals_v1_bind_proto_init() {
 	file_pkg_portals_v1_bind_proto_msgTypes[16].OneofWrappers = []any{
 		(*ControllerMessage_Push)(nil),
 		(*ControllerMessage_Get)(nil),
+		(*ControllerMessage_NamespaceDefault)(nil),
 	}
-	file_pkg_portals_v1_bind_proto_msgTypes[18].OneofWrappers = []any{
+	file_pkg_portals_v1_bind_proto_msgTypes[17].OneofWrappers = []any{
+		(*NamespaceDefaultUpdate_Policy)(nil),
+		(*NamespaceDefaultUpdate_Delete)(nil),
+	}
+	file_pkg_portals_v1_bind_proto_msgTypes[25].OneofWrappers = []any{
 		(*ControllerPush_Policy)(nil),
 		(*ControllerPush_Secrets)(nil),
 		(*ControllerPush_Unbind)(nil),
@@ -1960,7 +2402,7 @@ func file_pkg_portals_v1_bind_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_portals_v1_bind_proto_rawDesc), len(file_pkg_portals_v1_bind_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   25,
+			NumMessages:   32,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

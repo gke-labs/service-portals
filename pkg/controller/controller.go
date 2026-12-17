@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	portalsv1 "github.com/gke-labs/service-portals/pkg/portals/v1"
 	"google.golang.org/grpc"
@@ -32,6 +33,9 @@ import (
 type Core interface {
 	Push(ctx context.Context, push *portalsv1.ControllerPush, wait bool) (*portalsv1.PushAnswer, error)
 	Get(ctx context.Context, podUID string) (*portalsv1.GetResponse, error)
+	SetNamespaceDefault(namespace string, policy *portalsv1.EgressPolicy)
+	NamespaceDefault(namespace string) *portalsv1.EgressPolicy
+	DeleteNamespaceDefault(namespace string)
 }
 
 // Controller serves PodBindService to clients, authorizing callers and routing pushes to nodes.
@@ -169,6 +173,59 @@ func (c *Controller) Get(ctx context.Context, req *portalsv1.GetRequest) (*porta
 	}
 	c.logOutcome(caller, method, req.GetPodUid(), "ok")
 	return resp, nil
+}
+
+func (c *Controller) authorizeNamespace(ctx context.Context, fallback, ns string) (string, string, error) {
+	caller, err := c.auth.AuthorizeClient(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	method := methodOr(ctx, fallback)
+	if ns == "" {
+		c.logOutcome(caller, method, "", "invalid argument: missing namespace")
+		return "", "", status.Error(codes.InvalidArgument, "namespace cannot be empty")
+	}
+	return caller, method, nil
+}
+
+// SetNamespaceDefaultPolicy validates, stores, and broadcasts a namespace default egress policy.
+func (c *Controller) SetNamespaceDefaultPolicy(ctx context.Context, req *portalsv1.SetNamespaceDefaultPolicyRequest) (*portalsv1.SetNamespaceDefaultPolicyResponse, error) {
+	ns := req.GetNamespace()
+	caller, method, err := c.authorizeNamespace(ctx, "SetNamespaceDefaultPolicy", ns)
+	if err != nil {
+		return nil, err
+	}
+	if err := portalsv1.ValidateNamespaceDefaultPolicy(req.GetPolicy()); err != nil {
+		c.logOutcome(caller, method, "", "namespace "+ns+": invalid argument: "+err.Error())
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	c.core.SetNamespaceDefault(ns, req.GetPolicy())
+	c.logOutcome(caller, method, "", "namespace "+ns+": ok")
+	return &portalsv1.SetNamespaceDefaultPolicyResponse{Namespace: ns}, nil
+}
+
+// GetNamespaceDefaultPolicy returns the currently configured default egress policy for a namespace.
+func (c *Controller) GetNamespaceDefaultPolicy(ctx context.Context, req *portalsv1.GetNamespaceDefaultPolicyRequest) (*portalsv1.GetNamespaceDefaultPolicyResponse, error) {
+	ns := req.GetNamespace()
+	caller, method, err := c.authorizeNamespace(ctx, "GetNamespaceDefaultPolicy", ns)
+	if err != nil {
+		return nil, err
+	}
+	pol := c.core.NamespaceDefault(ns)
+	c.logOutcome(caller, method, "", fmt.Sprintf("namespace %s: found=%t", ns, pol != nil))
+	return &portalsv1.GetNamespaceDefaultPolicyResponse{Namespace: ns, Found: pol != nil, Policy: pol}, nil
+}
+
+// DeleteNamespaceDefaultPolicy removes a namespace default egress policy and broadcasts the deletion.
+func (c *Controller) DeleteNamespaceDefaultPolicy(ctx context.Context, req *portalsv1.DeleteNamespaceDefaultPolicyRequest) (*portalsv1.DeleteNamespaceDefaultPolicyResponse, error) {
+	ns := req.GetNamespace()
+	caller, method, err := c.authorizeNamespace(ctx, "DeleteNamespaceDefaultPolicy", ns)
+	if err != nil {
+		return nil, err
+	}
+	c.core.DeleteNamespaceDefault(ns)
+	c.logOutcome(caller, method, "", "namespace "+ns+": ok")
+	return &portalsv1.DeleteNamespaceDefaultPolicyResponse{Namespace: ns}, nil
 }
 
 func (c *Controller) push(ctx context.Context, caller, method, podUID string, push *portalsv1.ControllerPush, wait bool) (*portalsv1.PushAnswer, error) {

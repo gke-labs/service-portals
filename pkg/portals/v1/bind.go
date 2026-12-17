@@ -114,6 +114,8 @@ func (x *ControllerMessage) Format(f fmt.State, c rune) {
 			fmt.Fprintf(&b, "push:<%v>", payload.Push)
 		case *ControllerMessage_Get:
 			fmt.Fprintf(&b, "get:<%v>", payload.Get)
+		case *ControllerMessage_NamespaceDefault:
+			fmt.Fprintf(&b, "namespace_default:<%v>", payload.NamespaceDefault)
 		}
 	}
 	if _, err := io.WriteString(f, b.String()); err != nil {

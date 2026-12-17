@@ -37,6 +37,15 @@ service PodBindService {
 
   // Get retrieves the current binding and status of a pod.
   rpc Get(GetRequest) returns (GetResponse);
+
+  // SetNamespaceDefaultPolicy sets the default egress policy for pods in a namespace.
+  rpc SetNamespaceDefaultPolicy(SetNamespaceDefaultPolicyRequest) returns (SetNamespaceDefaultPolicyResponse);
+
+  // GetNamespaceDefaultPolicy retrieves the default egress policy for a namespace, if set.
+  rpc GetNamespaceDefaultPolicy(GetNamespaceDefaultPolicyRequest) returns (GetNamespaceDefaultPolicyResponse);
+
+  // DeleteNamespaceDefaultPolicy removes the default egress policy for a namespace.
+  rpc DeleteNamespaceDefaultPolicy(DeleteNamespaceDefaultPolicyRequest) returns (DeleteNamespaceDefaultPolicyResponse);
 }
 
 // NodeStreamService is served by the Service Portal Controller and dialed by node agents.
@@ -370,8 +379,34 @@ message ControllerMessage {
 
     // A Get query delivered to the node.
     ControllerGet get = 2;
+
+    // A per-namespace default egress policy update delivered to the node.
+    NamespaceDefaultUpdate namespace_default = 3;
   }
 }
+
+// NamespaceDefaultUpdate delivers a per-namespace default policy set or deletion to a node.
+message NamespaceDefaultUpdate {
+  string namespace = 1;
+  oneof action {
+    EgressPolicy policy = 2;
+    bool delete = 3;
+  }
+}
+
+message SetNamespaceDefaultPolicyRequest {
+  string namespace = 1;
+  EgressPolicy policy = 2;
+}
+message SetNamespaceDefaultPolicyResponse { string namespace = 1; }
+message GetNamespaceDefaultPolicyRequest { string namespace = 1; }
+message GetNamespaceDefaultPolicyResponse {
+  string namespace = 1;
+  bool found = 2;
+  EgressPolicy policy = 3;
+}
+message DeleteNamespaceDefaultPolicyRequest { string namespace = 1; }
+message DeleteNamespaceDefaultPolicyResponse { string namespace = 1; }
 
 // ControllerGet queries the node agent for the current binding state of a pod.
 message ControllerGet {

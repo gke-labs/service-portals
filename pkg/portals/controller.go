@@ -157,6 +157,11 @@ func handleStream(ctx context.Context, stream portalsv1.NodeStreamService_Stream
 					continue
 				}
 				out = &portalsv1.NodeMessage{Payload: &portalsv1.NodeMessage_GetAnswer_{GetAnswer_: handleGet(ctx, cfg.pm, cfg.store, p.Get)}}
+			case *portalsv1.ControllerMessage_NamespaceDefault:
+				if p.NamespaceDefault != nil {
+					handleNamespaceDefault(ctx, cfg.store, p.NamespaceDefault)
+				}
+				continue
 			default:
 				continue
 			}
@@ -181,6 +186,22 @@ func handleStream(ctx context.Context, stream portalsv1.NodeStreamService_Stream
 		case out := <-sendCh:
 			if err := stream.Send(out); err != nil {
 				return err
+			}
+		}
+	}
+}
+
+func handleNamespaceDefault(ctx context.Context, store *portalsv1.BindingStore, upd *portalsv1.NamespaceDefaultUpdate) {
+	log, ns := scoped.Log(ctx), upd.GetNamespace()
+	switch act := upd.GetAction().(type) {
+	case *portalsv1.NamespaceDefaultUpdate_Policy:
+		if err := store.SetNamespaceDefault(ns, act.Policy); err != nil {
+			log.Error(err, "controller: failed to apply namespace default policy", "namespace", ns)
+		}
+	case *portalsv1.NamespaceDefaultUpdate_Delete:
+		if act.Delete {
+			if err := store.DeleteNamespaceDefault(ns); err != nil {
+				log.Error(err, "controller: failed to delete namespace default policy", "namespace", ns)
 			}
 		}
 	}

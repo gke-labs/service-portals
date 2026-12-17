@@ -38,8 +38,28 @@ type fakeCore struct {
 	mu     sync.Mutex
 	pushes []*portalsv1.ControllerPush
 	waits  []bool
+	nsDef  map[string]*portalsv1.EgressPolicy
 	pushFn func(ctx context.Context, push *portalsv1.ControllerPush, wait bool) (*portalsv1.PushAnswer, error)
 	getFn  func(ctx context.Context, podUID string) (*portalsv1.GetResponse, error)
+}
+
+func (f *fakeCore) SetNamespaceDefault(ns string, p *portalsv1.EgressPolicy) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.nsDef == nil {
+		f.nsDef = map[string]*portalsv1.EgressPolicy{}
+	}
+	f.nsDef[ns] = p
+}
+func (f *fakeCore) NamespaceDefault(ns string) *portalsv1.EgressPolicy {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.nsDef[ns]
+}
+func (f *fakeCore) DeleteNamespaceDefault(ns string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.nsDef, ns)
 }
 
 func (f *fakeCore) Get(ctx context.Context, podUID string) (*portalsv1.GetResponse, error) {
@@ -889,4 +909,63 @@ func TestController_Concurrency(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestController_NamespaceDefaultPolicy(t *testing.T) {
+	env := newTestEnv(t)
+	defer env.stop()
+	okCtx, badCtx := clientCtx(t, "allowed-token"), clientCtx(t, "unauthorized-token")
+	pol := &portalsv1.EgressPolicy{Rules: []*portalsv1.EgressRule{{Https: &portalsv1.HttpsRule{Hostnames: []string{"proxy.golang.org"}}}}}
+	withSecrets := &portalsv1.EgressPolicy{Rules: []*portalsv1.EgressRule{{Https: &portalsv1.HttpsRule{
+		Hostnames: []string{"api.github.com"},
+		Effects:   &portalsv1.HttpRuleEffects{ReplaceHeaders: []*portalsv1.CredentialHeader{{Header: "Authorization", CredentialUri: "secret://tok"}}},
+	}}}}
+	set := func(ctx context.Context, ns string, p *portalsv1.EgressPolicy) error {
+		_, err := env.client.SetNamespaceDefaultPolicy(ctx, &portalsv1.SetNamespaceDefaultPolicyRequest{Namespace: ns, Policy: p})
+		return err
+	}
+	get := func(ctx context.Context, ns string) (*portalsv1.GetNamespaceDefaultPolicyResponse, error) {
+		return env.client.GetNamespaceDefaultPolicy(ctx, &portalsv1.GetNamespaceDefaultPolicyRequest{Namespace: ns})
+	}
+	del := func(ctx context.Context, ns string) error {
+		_, err := env.client.DeleteNamespaceDefaultPolicy(ctx, &portalsv1.DeleteNamespaceDefaultPolicyRequest{Namespace: ns})
+		return err
+	}
+	_, deniedGet := get(badCtx, "ns-a")
+	_, emptyGet := get(okCtx, "")
+	for _, tc := range []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{"unauth Set", set(t.Context(), "ns-a", pol), codes.Unauthenticated},
+		{"denied Set", set(badCtx, "ns-a", pol), codes.PermissionDenied},
+		{"denied Get", deniedGet, codes.PermissionDenied},
+		{"denied Del", del(badCtx, "ns-a"), codes.PermissionDenied},
+		{"empty ns Set", set(okCtx, "", pol), codes.InvalidArgument},
+		{"nil policy", set(okCtx, "ns-a", nil), codes.InvalidArgument},
+		{"replace_headers", set(okCtx, "ns-a", withSecrets), codes.InvalidArgument},
+		{"empty ns Get", emptyGet, codes.InvalidArgument},
+		{"empty ns Del", del(okCtx, ""), codes.InvalidArgument},
+	} {
+		if got := status.Code(tc.err); got != tc.want {
+			t.Errorf("%s: code = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	if r, err := get(okCtx, "ns-a"); err != nil || r.GetFound() {
+		t.Fatalf("unset Get = (%+v, %v), want found=false", r, err)
+	}
+	if err := set(okCtx, "ns-a", pol); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if r, err := get(okCtx, "ns-a"); err != nil || !r.GetFound() || len(r.GetPolicy().GetRules()) != 1 {
+		t.Fatalf("set Get = (%+v, %v), want found=true", r, err)
+	}
+	if err := del(okCtx, "ns-a"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if r, err := get(okCtx, "ns-a"); err != nil || r.GetFound() {
+		t.Fatalf("post-delete Get = (%+v, %v), want found=false", r, err)
+	}
 }

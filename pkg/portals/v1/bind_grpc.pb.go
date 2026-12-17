@@ -33,10 +33,13 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	PodBindService_Bind_FullMethodName          = "/portals.v1.PodBindService/Bind"
-	PodBindService_InjectSecrets_FullMethodName = "/portals.v1.PodBindService/InjectSecrets"
-	PodBindService_Unbind_FullMethodName        = "/portals.v1.PodBindService/Unbind"
-	PodBindService_Get_FullMethodName           = "/portals.v1.PodBindService/Get"
+	PodBindService_Bind_FullMethodName                         = "/portals.v1.PodBindService/Bind"
+	PodBindService_InjectSecrets_FullMethodName                = "/portals.v1.PodBindService/InjectSecrets"
+	PodBindService_Unbind_FullMethodName                       = "/portals.v1.PodBindService/Unbind"
+	PodBindService_Get_FullMethodName                          = "/portals.v1.PodBindService/Get"
+	PodBindService_SetNamespaceDefaultPolicy_FullMethodName    = "/portals.v1.PodBindService/SetNamespaceDefaultPolicy"
+	PodBindService_GetNamespaceDefaultPolicy_FullMethodName    = "/portals.v1.PodBindService/GetNamespaceDefaultPolicy"
+	PodBindService_DeleteNamespaceDefaultPolicy_FullMethodName = "/portals.v1.PodBindService/DeleteNamespaceDefaultPolicy"
 )
 
 // PodBindServiceClient is the client API for PodBindService service.
@@ -56,6 +59,12 @@ type PodBindServiceClient interface {
 	Unbind(ctx context.Context, in *UnbindRequest, opts ...grpc.CallOption) (*UnbindResponse, error)
 	// Get retrieves the current binding and status of a pod.
 	Get(ctx context.Context, in *GetRequest, opts ...grpc.CallOption) (*GetResponse, error)
+	// SetNamespaceDefaultPolicy sets the default egress policy for pods in a namespace.
+	SetNamespaceDefaultPolicy(ctx context.Context, in *SetNamespaceDefaultPolicyRequest, opts ...grpc.CallOption) (*SetNamespaceDefaultPolicyResponse, error)
+	// GetNamespaceDefaultPolicy retrieves the default egress policy for a namespace, if set.
+	GetNamespaceDefaultPolicy(ctx context.Context, in *GetNamespaceDefaultPolicyRequest, opts ...grpc.CallOption) (*GetNamespaceDefaultPolicyResponse, error)
+	// DeleteNamespaceDefaultPolicy removes the default egress policy for a namespace.
+	DeleteNamespaceDefaultPolicy(ctx context.Context, in *DeleteNamespaceDefaultPolicyRequest, opts ...grpc.CallOption) (*DeleteNamespaceDefaultPolicyResponse, error)
 }
 
 type podBindServiceClient struct {
@@ -106,6 +115,36 @@ func (c *podBindServiceClient) Get(ctx context.Context, in *GetRequest, opts ...
 	return out, nil
 }
 
+func (c *podBindServiceClient) SetNamespaceDefaultPolicy(ctx context.Context, in *SetNamespaceDefaultPolicyRequest, opts ...grpc.CallOption) (*SetNamespaceDefaultPolicyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetNamespaceDefaultPolicyResponse)
+	err := c.cc.Invoke(ctx, PodBindService_SetNamespaceDefaultPolicy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *podBindServiceClient) GetNamespaceDefaultPolicy(ctx context.Context, in *GetNamespaceDefaultPolicyRequest, opts ...grpc.CallOption) (*GetNamespaceDefaultPolicyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetNamespaceDefaultPolicyResponse)
+	err := c.cc.Invoke(ctx, PodBindService_GetNamespaceDefaultPolicy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *podBindServiceClient) DeleteNamespaceDefaultPolicy(ctx context.Context, in *DeleteNamespaceDefaultPolicyRequest, opts ...grpc.CallOption) (*DeleteNamespaceDefaultPolicyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteNamespaceDefaultPolicyResponse)
+	err := c.cc.Invoke(ctx, PodBindService_DeleteNamespaceDefaultPolicy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // PodBindServiceServer is the server API for PodBindService service.
 // All implementations must embed UnimplementedPodBindServiceServer
 // for forward compatibility.
@@ -123,6 +162,12 @@ type PodBindServiceServer interface {
 	Unbind(context.Context, *UnbindRequest) (*UnbindResponse, error)
 	// Get retrieves the current binding and status of a pod.
 	Get(context.Context, *GetRequest) (*GetResponse, error)
+	// SetNamespaceDefaultPolicy sets the default egress policy for pods in a namespace.
+	SetNamespaceDefaultPolicy(context.Context, *SetNamespaceDefaultPolicyRequest) (*SetNamespaceDefaultPolicyResponse, error)
+	// GetNamespaceDefaultPolicy retrieves the default egress policy for a namespace, if set.
+	GetNamespaceDefaultPolicy(context.Context, *GetNamespaceDefaultPolicyRequest) (*GetNamespaceDefaultPolicyResponse, error)
+	// DeleteNamespaceDefaultPolicy removes the default egress policy for a namespace.
+	DeleteNamespaceDefaultPolicy(context.Context, *DeleteNamespaceDefaultPolicyRequest) (*DeleteNamespaceDefaultPolicyResponse, error)
 	mustEmbedUnimplementedPodBindServiceServer()
 }
 
@@ -144,6 +189,15 @@ func (UnimplementedPodBindServiceServer) Unbind(context.Context, *UnbindRequest)
 }
 func (UnimplementedPodBindServiceServer) Get(context.Context, *GetRequest) (*GetResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Get not implemented")
+}
+func (UnimplementedPodBindServiceServer) SetNamespaceDefaultPolicy(context.Context, *SetNamespaceDefaultPolicyRequest) (*SetNamespaceDefaultPolicyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetNamespaceDefaultPolicy not implemented")
+}
+func (UnimplementedPodBindServiceServer) GetNamespaceDefaultPolicy(context.Context, *GetNamespaceDefaultPolicyRequest) (*GetNamespaceDefaultPolicyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetNamespaceDefaultPolicy not implemented")
+}
+func (UnimplementedPodBindServiceServer) DeleteNamespaceDefaultPolicy(context.Context, *DeleteNamespaceDefaultPolicyRequest) (*DeleteNamespaceDefaultPolicyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteNamespaceDefaultPolicy not implemented")
 }
 func (UnimplementedPodBindServiceServer) mustEmbedUnimplementedPodBindServiceServer() {}
 func (UnimplementedPodBindServiceServer) testEmbeddedByValue()                        {}
@@ -238,6 +292,60 @@ func _PodBindService_Get_Handler(srv interface{}, ctx context.Context, dec func(
 	return interceptor(ctx, in, info, handler)
 }
 
+func _PodBindService_SetNamespaceDefaultPolicy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetNamespaceDefaultPolicyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PodBindServiceServer).SetNamespaceDefaultPolicy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PodBindService_SetNamespaceDefaultPolicy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PodBindServiceServer).SetNamespaceDefaultPolicy(ctx, req.(*SetNamespaceDefaultPolicyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _PodBindService_GetNamespaceDefaultPolicy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetNamespaceDefaultPolicyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PodBindServiceServer).GetNamespaceDefaultPolicy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PodBindService_GetNamespaceDefaultPolicy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PodBindServiceServer).GetNamespaceDefaultPolicy(ctx, req.(*GetNamespaceDefaultPolicyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _PodBindService_DeleteNamespaceDefaultPolicy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteNamespaceDefaultPolicyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PodBindServiceServer).DeleteNamespaceDefaultPolicy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PodBindService_DeleteNamespaceDefaultPolicy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PodBindServiceServer).DeleteNamespaceDefaultPolicy(ctx, req.(*DeleteNamespaceDefaultPolicyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // PodBindService_ServiceDesc is the grpc.ServiceDesc for PodBindService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -260,6 +368,18 @@ var PodBindService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Get",
 			Handler:    _PodBindService_Get_Handler,
+		},
+		{
+			MethodName: "SetNamespaceDefaultPolicy",
+			Handler:    _PodBindService_SetNamespaceDefaultPolicy_Handler,
+		},
+		{
+			MethodName: "GetNamespaceDefaultPolicy",
+			Handler:    _PodBindService_GetNamespaceDefaultPolicy_Handler,
+		},
+		{
+			MethodName: "DeleteNamespaceDefaultPolicy",
+			Handler:    _PodBindService_DeleteNamespaceDefaultPolicy_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -34,8 +34,10 @@ import (
 
 	portalsv1 "github.com/gke-labs/service-portals/pkg/portals/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 type fakeControllerServer struct {
@@ -47,6 +49,7 @@ type fakeControllerServer struct {
 	pushCh     chan *portalsv1.ControllerPush
 	getCh      chan *portalsv1.ControllerGet
 	getAnsCh   chan *portalsv1.GetAnswer
+	nsCh       chan *portalsv1.NamespaceDefaultUpdate
 	dropStream chan struct{}
 }
 
@@ -57,6 +60,7 @@ func newFakeControllerServer() *fakeControllerServer {
 		pushCh:     make(chan *portalsv1.ControllerPush, 10),
 		getCh:      make(chan *portalsv1.ControllerGet, 10),
 		getAnsCh:   make(chan *portalsv1.GetAnswer, 10),
+		nsCh:       make(chan *portalsv1.NamespaceDefaultUpdate, 10),
 		dropStream: make(chan struct{}, 1),
 	}
 }
@@ -109,6 +113,12 @@ func (s *fakeControllerServer) Stream(stream portalsv1.NodeStreamService_StreamS
 		case get := <-s.getCh:
 			if err := stream.Send(&portalsv1.ControllerMessage{
 				Payload: &portalsv1.ControllerMessage_Get{Get: get},
+			}); err != nil {
+				return err
+			}
+		case upd := <-s.nsCh:
+			if err := stream.Send(&portalsv1.ControllerMessage{
+				Payload: &portalsv1.ControllerMessage_NamespaceDefault{NamespaceDefault: upd},
 			}); err != nil {
 				return err
 			}
@@ -209,7 +219,8 @@ func TestControllerClient_LifecycleAndAcceptance(t *testing.T) {
 	pm := NewPodMap()
 	pm.AddOrUpdatePod(&PodInfo{UID: "pod-1", IPs: []string{"10.0.0.1"}})
 
-	store, err := portalsv1.NewBindingStore("")
+	storeDir := filepath.Join(tmpDir, "store")
+	store, err := portalsv1.NewBindingStore(storeDir)
 	if err != nil {
 		t.Fatalf("failed to create BindingStore: %v", err)
 	}
@@ -513,7 +524,35 @@ func TestControllerClient_LifecycleAndAcceptance(t *testing.T) {
 		t.Fatal("expected policy to be removed after unbind")
 	}
 
-	// 8. Stream drops -> reconnects, restates pods, token file re-read, bindings still enforce
+	// 7b. Namespace default set over stream + PodBindService RPCs on BindingStore.
+	waitNS := func(ns string, want bool) {
+		t.Helper()
+		for range 100 {
+			if (store.NamespaceDefault(ns) != nil) == want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("namespace %s default present=%v, want %v", ns, store.NamespaceDefault(ns) != nil, want)
+	}
+	fakeController.nsCh <- &portalsv1.NamespaceDefaultUpdate{
+		Namespace: "ns-a", Action: &portalsv1.NamespaceDefaultUpdate_Policy{Policy: noSecPolicy},
+	}
+	waitNS("ns-a", true)
+	if r, err := store.GetNamespaceDefaultPolicy(t.Context(), &portalsv1.GetNamespaceDefaultPolicyRequest{Namespace: "ns-a"}); err != nil || !r.GetFound() {
+		t.Fatalf("GetNamespaceDefaultPolicy(ns-a) = (%+v, %v), want found", r, err)
+	}
+	if _, err := store.SetNamespaceDefaultPolicy(t.Context(), &portalsv1.SetNamespaceDefaultPolicyRequest{Namespace: "ns-bad", Policy: policyWithSecrets}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("SetNamespaceDefaultPolicy(replace_headers) code = %v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := store.SetNamespaceDefaultPolicy(t.Context(), &portalsv1.SetNamespaceDefaultPolicyRequest{Namespace: "ns-local", Policy: noSecPolicy}); err != nil {
+		t.Fatalf("SetNamespaceDefaultPolicy(ns-local): %v", err)
+	}
+	if _, err := store.DeleteNamespaceDefaultPolicy(t.Context(), &portalsv1.DeleteNamespaceDefaultPolicyRequest{Namespace: "ns-local"}); err != nil || store.NamespaceDefault("ns-local") != nil {
+		t.Fatalf("DeleteNamespaceDefaultPolicy(ns-local): err=%v", err)
+	}
+
+	// 8. Stream drops -> reconnects, restates pods, token file re-read, bindings & persisted namespace defaults still enforce
 	// First, rotate token file
 	if err := os.WriteFile(tokenPath, []byte("token-rotated-v2"), 0600); err != nil {
 		t.Fatalf("updating token file: %v", err)
@@ -536,6 +575,18 @@ func TestControllerClient_LifecycleAndAcceptance(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for restated pod declaration after reconnect")
+	}
+
+	// Reconnecting to an empty controller must not wipe persisted namespace defaults.
+	if reloaded, err := portalsv1.NewBindingStore(storeDir); err != nil || reloaded.NamespaceDefault("ns-a") == nil {
+		t.Fatalf("persisted namespace default wiped on empty-controller reconnect: err=%v", err)
+	}
+	fakeController.nsCh <- &portalsv1.NamespaceDefaultUpdate{
+		Namespace: "ns-a", Action: &portalsv1.NamespaceDefaultUpdate_Delete{Delete: true},
+	}
+	waitNS("ns-a", false)
+	if r, err := store.GetNamespaceDefaultPolicy(t.Context(), &portalsv1.GetNamespaceDefaultPolicyRequest{Namespace: "ns-a"}); err != nil || r.GetFound() {
+		t.Fatalf("post-delete GetNamespaceDefaultPolicy(ns-a) = (%+v, %v), want not found", r, err)
 	}
 
 	// Verify token was re-read on reconnect

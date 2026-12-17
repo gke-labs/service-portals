@@ -200,6 +200,10 @@ func (f *fakeExampleCore) Get(ctx context.Context, podUID string) (*portalsv1.Ge
 	return &portalsv1.GetResponse{PodUid: podUID}, nil
 }
 
+func (f *fakeExampleCore) SetNamespaceDefault(string, *portalsv1.EgressPolicy) {}
+func (f *fakeExampleCore) NamespaceDefault(string) *portalsv1.EgressPolicy     { return nil }
+func (f *fakeExampleCore) DeleteNamespaceDefault(string)                       {}
+
 type fakeExampleTokenReviews struct {
 	expectedToken string
 	allowedSA     string

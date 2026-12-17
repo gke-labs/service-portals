@@ -1238,3 +1238,63 @@ func TestServer_Get(t *testing.T) {
 		t.Fatalf("pending gets = %d, want 0", remaining)
 	}
 }
+
+func TestServer_NamespaceDefaultSync(t *testing.T) {
+	s, client := startTestServer(t, &fakeLookup{}, time.Minute)
+	polA := &portalsv1.EgressPolicy{Rules: []*portalsv1.EgressRule{{Https: &portalsv1.HttpsRule{Hostnames: []string{"proxy.golang.org"}}}}}
+	polB := &portalsv1.EgressPolicy{Rules: []*portalsv1.EgressRule{{Https: &portalsv1.HttpsRule{Hostnames: []string{"pypi.org"}}}}}
+	open := func(srv *Server, cl portalsv1.NodeStreamServiceClient, node string, wait bool) (portalsv1.NodeStreamService_StreamClient, context.CancelFunc) {
+		st, cancel := openStream(t, cl, node, "")
+		t.Cleanup(cancel)
+		for range 50 {
+			srv.mu.Lock()
+			ok := !wait || srv.nodes[node] != nil
+			srv.mu.Unlock()
+			if ok {
+				return st, cancel
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("node %s did not register", node)
+		return nil, nil
+	}
+	expect := func(st portalsv1.NodeStreamService_StreamClient, ns string, del bool) {
+		t.Helper()
+		msg, err := st.Recv()
+		if err != nil {
+			t.Fatalf("Recv: %v", err)
+		}
+		if u := msg.GetNamespaceDefault(); u.GetNamespace() != ns || u.GetDelete() != del || (!del && u.GetPolicy() == nil) {
+			t.Fatalf("got %+v, want ns=%s delete=%v", u, ns, del)
+		}
+	}
+
+	// Broadcast to multiple connected nodes, then replay on new connect and reconnect.
+	s1, c1 := open(s, client, "node-1", true)
+	s2, _ := open(s, client, "node-2", true)
+	s.SetNamespaceDefault("ns-a", polA)
+	s.SetNamespaceDefault("ns-b", polB)
+	for _, st := range []portalsv1.NodeStreamService_StreamClient{s1, s2} {
+		expect(st, "ns-a", false)
+		expect(st, "ns-b", false)
+	}
+	s3, _ := open(s, client, "node-3", false)
+	c1()
+	s1b, _ := open(s, client, "node-1", false)
+	for _, st := range []portalsv1.NodeStreamService_StreamClient{s3, s1b} {
+		expect(st, "ns-a", false)
+		expect(st, "ns-b", false)
+	}
+	// Delete propagates to connected nodes and is omitted on subsequent connects.
+	s.DeleteNamespaceDefault("ns-a")
+	for _, st := range []portalsv1.NodeStreamService_StreamClient{s1b, s2, s3} {
+		expect(st, "ns-a", true)
+	}
+	s4, _ := open(s, client, "node-4", false)
+	expect(s4, "ns-b", false)
+	// Empty controller enqueues nothing on connect (FIFO sentinel arrives first).
+	emptySrv, emptyClient := startTestServer(t, &fakeLookup{}, time.Minute)
+	es, _ := open(emptySrv, emptyClient, "node-restart", true)
+	emptySrv.SetNamespaceDefault("ns-probe", polA)
+	expect(es, "ns-probe", false)
+}

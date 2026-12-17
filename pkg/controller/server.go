@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	"github.com/gke-labs/service-portals/pkg/scoped"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 const defaultPushTimeout = time.Minute
@@ -74,8 +76,21 @@ type nodeStream struct {
 	node   string
 	sendCh chan *pendingPush
 	getCh  chan *portalsv1.ControllerGet
+	nsSig  chan struct{}
+	nsQ    []*portalsv1.NamespaceDefaultUpdate // guarded by Server.mu
 	done   chan struct{}
 	pods   map[string]bool
+}
+
+func (ns *nodeStream) enqueueNSLocked(upd *portalsv1.NamespaceDefaultUpdate) {
+	ns.nsQ = slices.DeleteFunc(ns.nsQ, func(cur *portalsv1.NamespaceDefaultUpdate) bool {
+		return cur.GetNamespace() == upd.GetNamespace()
+	})
+	ns.nsQ = append(ns.nsQ, proto.CloneOf(upd))
+	select {
+	case ns.nsSig <- struct{}{}:
+	default:
+	}
 }
 
 // Server serves NodeStreamService and routes pushes to pods' nodes.
@@ -90,6 +105,7 @@ type Server struct {
 	pending map[string][]*pendingPush
 	byID    map[string]*pendingPush
 	gets    map[string]*pendingGet
+	nsDef   map[string]*portalsv1.EgressPolicy
 	nextID  uint64
 }
 
@@ -107,6 +123,7 @@ func NewServer(cfg ServerConfig) *Server {
 		pending:     make(map[string][]*pendingPush),
 		byID:        make(map[string]*pendingPush),
 		gets:        make(map[string]*pendingGet),
+		nsDef:       make(map[string]*portalsv1.EgressPolicy),
 	}
 }
 
@@ -126,12 +143,19 @@ func (s *Server) Stream(stream portalsv1.NodeStreamService_StreamServer) error {
 		defer cancel()
 	}
 
-	ns := &nodeStream{node: node, sendCh: make(chan *pendingPush, 64), getCh: make(chan *portalsv1.ControllerGet, 64), done: make(chan struct{}), pods: make(map[string]bool)}
+	ns := &nodeStream{node: node, sendCh: make(chan *pendingPush, 64), getCh: make(chan *portalsv1.ControllerGet, 64), nsSig: make(chan struct{}, 1), done: make(chan struct{}), pods: make(map[string]bool)}
 	s.mu.Lock()
 	if old, ok := s.nodes[node]; ok {
 		s.resetStreamLocked(old)
 	}
 	s.nodes[node] = ns
+	// Replay only namespaces currently known in memory; never send a wipe/replace
+	// snapshot so reconnecting nodes keep persisted defaults across controller restarts.
+	for _, k := range slices.Sorted(maps.Keys(s.nsDef)) {
+		ns.enqueueNSLocked(&portalsv1.NamespaceDefaultUpdate{
+			Namespace: k, Action: &portalsv1.NamespaceDefaultUpdate_Policy{Policy: s.nsDef[k]},
+		})
+	}
 	s.mu.Unlock()
 	log := scoped.Log(ctx)
 	log.Info("controller: node stream connected", "node", node)
@@ -172,6 +196,10 @@ func (s *Server) Stream(stream portalsv1.NodeStreamService_StreamServer) error {
 			if err := stream.Send(&portalsv1.ControllerMessage{Payload: &portalsv1.ControllerMessage_Get{Get: g}}); err != nil {
 				return err
 			}
+		case <-ns.nsSig:
+			if err := s.flushNamespaceDefaults(stream, ns); err != nil {
+				return err
+			}
 		case p := <-ns.sendCh:
 			s.mu.Lock()
 			dropped, push := p.dropped || p.sentStream != ns, p.push
@@ -185,6 +213,62 @@ func (s *Server) Stream(stream portalsv1.NodeStreamService_StreamServer) error {
 			s.drainPending(ns, p.podUID)
 		}
 	}
+}
+
+func (s *Server) flushNamespaceDefaults(stream portalsv1.NodeStreamService_StreamServer, ns *nodeStream) error {
+	for {
+		s.mu.Lock()
+		var upd *portalsv1.NamespaceDefaultUpdate
+		if len(ns.nsQ) > 0 {
+			upd, ns.nsQ[0] = ns.nsQ[0], nil
+			ns.nsQ = ns.nsQ[1:]
+			if len(ns.nsQ) == 0 {
+				ns.nsQ = nil
+			}
+		}
+		s.mu.Unlock()
+		if upd == nil {
+			return nil
+		}
+		select {
+		case <-ns.done:
+			return nil
+		default:
+		}
+		if err := stream.Send(&portalsv1.ControllerMessage{Payload: &portalsv1.ControllerMessage_NamespaceDefault{NamespaceDefault: upd}}); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *Server) broadcastNSLocked(upd *portalsv1.NamespaceDefaultUpdate) {
+	for _, ns := range s.nodes {
+		ns.enqueueNSLocked(upd)
+	}
+}
+
+// SetNamespaceDefault stores and broadcasts a validated default egress policy for namespace.
+func (s *Server) SetNamespaceDefault(namespace string, policy *portalsv1.EgressPolicy) {
+	cloned := proto.CloneOf(policy)
+	s.mu.Lock()
+	s.nsDef[namespace] = cloned
+	s.broadcastNSLocked(&portalsv1.NamespaceDefaultUpdate{Namespace: namespace, Action: &portalsv1.NamespaceDefaultUpdate_Policy{Policy: cloned}})
+	s.mu.Unlock()
+}
+
+// NamespaceDefault returns a copy of the default egress policy for namespace, or nil if unset.
+func (s *Server) NamespaceDefault(namespace string) *portalsv1.EgressPolicy {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return proto.CloneOf(s.nsDef[namespace])
+}
+
+// DeleteNamespaceDefault removes the default egress policy for namespace and broadcasts the deletion.
+func (s *Server) DeleteNamespaceDefault(namespace string) {
+	s.mu.Lock()
+	delete(s.nsDef, namespace)
+	s.broadcastNSLocked(&portalsv1.NamespaceDefaultUpdate{Namespace: namespace, Action: &portalsv1.NamespaceDefaultUpdate_Delete{Delete: true}})
+	s.mu.Unlock()
 }
 
 func (s *Server) drainPending(ns *nodeStream, skipUID string) {
@@ -209,6 +293,7 @@ func (s *Server) drainPending(ns *nodeStream, skipUID string) {
 
 func (s *Server) resetStreamLocked(ns *nodeStream) {
 	close(ns.done)
+	ns.nsQ = nil
 	for _, pushes := range s.pending {
 		for _, p := range pushes {
 			if p.sentStream == ns {

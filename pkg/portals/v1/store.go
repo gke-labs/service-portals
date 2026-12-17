@@ -157,7 +157,7 @@ func (s *BindingStore) loadFromDisk() error {
 			var pol EgressPolicy
 			if err != nil || ns == "" || fiErr != nil || fi.Mode().Perm()&0077 != 0 {
 				s.dropEntry("namespace "+d.Name(), path, "invalid or insecure file")
-			} else if data, err := os.ReadFile(path); err != nil || proto.Unmarshal(data, &pol) != nil || validateNamespaceDefaultPolicy(&pol) != nil {
+			} else if data, err := os.ReadFile(path); err != nil || proto.Unmarshal(data, &pol) != nil || ValidateNamespaceDefaultPolicy(&pol) != nil {
 				s.dropEntry("namespace "+ns, path, "unreadable or invalid policy")
 			} else {
 				s.nsDefaults[ns] = &pol
@@ -525,7 +525,9 @@ func (s *BindingStore) Policy(podUID string) *EgressPolicy {
 	return entry.policy
 }
 
-func validateNamespaceDefaultPolicy(policy *EgressPolicy) error {
+// ValidateNamespaceDefaultPolicy validates an egress policy for use as a namespace default.
+// Rules carrying replace_headers are rejected so secrets remain strictly per-pod.
+func ValidateNamespaceDefaultPolicy(policy *EgressPolicy) error {
 	errs := []error{policy.Validate()}
 	for i, r := range policy.GetRules() {
 		if len(r.GetHttp().GetEffects().GetReplaceHeaders()) > 0 || len(r.GetHttps().GetEffects().GetReplaceHeaders()) > 0 {
@@ -541,9 +543,13 @@ func (s *BindingStore) SetNamespaceDefault(namespace string, policy *EgressPolic
 	if namespace == "" {
 		return errors.New("namespace cannot be empty")
 	}
-	if err := validateNamespaceDefaultPolicy(policy); err != nil {
+	if err := ValidateNamespaceDefaultPolicy(policy); err != nil {
 		return err
 	}
+	return s.setNamespaceDefault(namespace, policy)
+}
+
+func (s *BindingStore) setNamespaceDefault(namespace string, policy *EgressPolicy) error {
 	cloned := proto.CloneOf(policy)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -577,6 +583,40 @@ func (s *BindingStore) DeleteNamespaceDefault(namespace string) error {
 	}
 	delete(s.nsDefaults, namespace)
 	return nil
+}
+
+// SetNamespaceDefaultPolicy implements PodBindServiceServer.
+func (s *BindingStore) SetNamespaceDefaultPolicy(_ context.Context, req *SetNamespaceDefaultPolicyRequest) (*SetNamespaceDefaultPolicyResponse, error) {
+	if req.GetNamespace() == "" {
+		return nil, status.Error(codes.InvalidArgument, "namespace cannot be empty")
+	}
+	if err := ValidateNamespaceDefaultPolicy(req.GetPolicy()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := s.setNamespaceDefault(req.GetNamespace(), req.GetPolicy()); err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to persist namespace default: %v", err)
+	}
+	return &SetNamespaceDefaultPolicyResponse{Namespace: req.GetNamespace()}, nil
+}
+
+// GetNamespaceDefaultPolicy implements PodBindServiceServer.
+func (s *BindingStore) GetNamespaceDefaultPolicy(_ context.Context, req *GetNamespaceDefaultPolicyRequest) (*GetNamespaceDefaultPolicyResponse, error) {
+	if req.GetNamespace() == "" {
+		return nil, status.Error(codes.InvalidArgument, "namespace cannot be empty")
+	}
+	pol := s.NamespaceDefault(req.GetNamespace())
+	return &GetNamespaceDefaultPolicyResponse{Namespace: req.GetNamespace(), Found: pol != nil, Policy: pol}, nil
+}
+
+// DeleteNamespaceDefaultPolicy implements PodBindServiceServer.
+func (s *BindingStore) DeleteNamespaceDefaultPolicy(_ context.Context, req *DeleteNamespaceDefaultPolicyRequest) (*DeleteNamespaceDefaultPolicyResponse, error) {
+	if req.GetNamespace() == "" {
+		return nil, status.Error(codes.InvalidArgument, "namespace cannot be empty")
+	}
+	if err := s.DeleteNamespaceDefault(req.GetNamespace()); err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to remove namespace default: %v", err)
+	}
+	return &DeleteNamespaceDefaultPolicyResponse{Namespace: req.GetNamespace()}, nil
 }
 
 // EffectivePolicy returns the merged egress policy for (podUID, namespace), or nil
