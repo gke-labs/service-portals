@@ -164,6 +164,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if res.contentType != "" {
 		w.Header().Set("Content-Type", res.contentType)
 	}
+	w.Header().Set(pullthrough.CacheHeader, pullthrough.CacheBypass)
 	w.WriteHeader(res.status)
 	if r.Method != http.MethodHead {
 		_, err := w.Write(res.body)
@@ -192,6 +193,9 @@ func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key string
 	}
 	if !ignoreTTL && !h.isFresh(entry.ModTime, mutable) {
 		return false
+	}
+	if ignoreTTL {
+		w.Header().Set(pullthrough.CacheHeader, pullthrough.CacheMiss)
 	}
 	// Go module proxy Content-Type is inferred from the path rather than persisted in framed metadata.
 	pullthrough.ServeEntry(w, r, pullthrough.Meta{Headers: http.Header{"Content-Type": {contentType}}}, entry)
@@ -287,6 +291,7 @@ func (h *Handler) proxyDirect(w http.ResponseWriter, r *http.Request, idempotent
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
+	w.Header().Set(pullthrough.CacheHeader, pullthrough.CacheBypass)
 	w.WriteHeader(resp.StatusCode)
 	if r.Method != http.MethodHead {
 		_, err := io.Copy(w, resp.Body)

@@ -75,6 +75,9 @@ func ServeEntry(w http.ResponseWriter, r *http.Request, meta Meta, entry Entry) 
 		http.Error(w, "missing cached body", http.StatusInternalServerError)
 		return
 	}
+	if w.Header().Get(CacheHeader) == "" {
+		w.Header().Set(CacheHeader, entry.cacheOutcome())
+	}
 	http.ServeContent(w, r, "", modTime, body)
 }
 
@@ -85,11 +88,15 @@ type Fetcher struct {
 	Timeout     time.Duration
 	PrepareMeta func(*Meta, *http.Response)
 	initOnce    sync.Once
-	flights     Singleflight[bool]
+	flights     Singleflight[string]
 }
 
 // ServeCached serves key from Store if present; HEAD uses Store.Stat without Open.
 func (f *Fetcher) ServeCached(w http.ResponseWriter, r *http.Request, key string) bool {
+	return f.serveCached(w, r, key, "")
+}
+
+func (f *Fetcher) serveCached(w http.ResponseWriter, r *http.Request, key, cacheOutcome string) bool {
 	if f.Store == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 		return false
 	}
@@ -108,6 +115,9 @@ func (f *Fetcher) ServeCached(w http.ResponseWriter, r *http.Request, key string
 			klog.FromContext(r.Context()).Error(err, "reading cache entry")
 		}
 		return false
+	}
+	if cacheOutcome != "" {
+		entry.cacheStatus = cacheOutcome
 	}
 	ServeEntry(w, r, meta, entry)
 	return true
@@ -138,7 +148,7 @@ func (f *Fetcher) Serve(w http.ResponseWriter, r *http.Request, key, target stri
 			hdr[k] = append([]string(nil), v...)
 		}
 	}
-	cached, err := f.flights.Do(r.Context(), key, func(fetchCtx context.Context) (bool, error) {
+	outcome, err := f.flights.Do(r.Context(), key, func(fetchCtx context.Context) (string, error) {
 		return f.fill(fetchCtx, key, target, hdr, &handoff)
 	})
 	if d := handoff.Swap(leaderClosed); d != nil {
@@ -157,15 +167,15 @@ func (f *Fetcher) Serve(w http.ResponseWriter, r *http.Request, key, target stri
 		}
 		return
 	}
-	if cached && f.ServeCached(w, r, key) {
+	if outcome != "" && f.serveCached(w, r, key, outcome) {
 		return
 	}
 	ProxyDirect(w, r, f.Client, target, true)
 }
 
-func (f *Fetcher) fill(fetchCtx context.Context, key, target string, hdr http.Header, handoff *atomic.Pointer[directStream]) (bool, error) {
-	if _, err := f.Store.Stat(fetchCtx, key, nil); err == nil {
-		return true, nil
+func (f *Fetcher) fill(fetchCtx context.Context, key, target string, hdr http.Header, handoff *atomic.Pointer[directStream]) (string, error) {
+	if entry, err := f.Store.Stat(fetchCtx, key, nil); err == nil {
+		return entry.cacheOutcome(), nil
 	} else if !errors.Is(err, os.ErrNotExist) && fetchCtx.Err() == nil {
 		klog.FromContext(fetchCtx).Error(err, "checking cache before fill")
 	}
@@ -184,11 +194,11 @@ func (f *Fetcher) fill(fetchCtx context.Context, key, target string, hdr http.He
 	}()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	req.Header = hdr
 	if resp, err = f.Client.Do(req); err != nil {
-		return false, err
+		return "", err
 	}
 	if Cacheable(resp) {
 		meta := Meta{Headers: make(http.Header)}
@@ -198,24 +208,28 @@ func (f *Fetcher) fill(fetchCtx context.Context, key, target string, hdr http.He
 		}
 		cr := &io.LimitedReader{R: resp.Body, N: 1<<63 - 1}
 		if err = f.Store.Write(fetchCtx, key, meta, cr, resp.ContentLength, time.Now()); !errors.Is(err, diskcache.ErrTooLarge) {
-			return err == nil, err
+			if err != nil {
+				return "", err
+			}
+			return CacheMiss, nil
 		}
 		if cr.N < 1<<63-1 {
-			return false, nil
+			return "", nil
 		}
 	}
 	if !stopTimeout() {
-		return false, fetchCtx.Err()
+		return "", fetchCtx.Err()
 	}
 	if handoff.CompareAndSwap(nil, &directStream{resp, reqCancel}) {
 		resp, reqCancel = nil, nil
 	}
-	return false, nil
+	return "", nil
 }
 
 func streamResponse(w http.ResponseWriter, r *http.Request, resp *http.Response) {
 	defer closeLogged(r.Context(), resp.Body)
 	CopyHeaders(w.Header(), resp.Header)
+	w.Header().Set(CacheHeader, CacheBypass)
 	w.WriteHeader(resp.StatusCode)
 	if r.Method != http.MethodHead {
 		if _, err := io.Copy(w, resp.Body); err != nil {

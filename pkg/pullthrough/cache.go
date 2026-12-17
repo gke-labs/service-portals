@@ -25,13 +25,37 @@ import (
 	"github.com/gke-labs/service-portals/pkg/diskcache"
 )
 
-const defaultFetchTimeout = 5 * time.Minute
+const (
+	defaultFetchTimeout = 5 * time.Minute
+
+	// CacheHeader is the response header reporting pull-through cache outcomes
+	// to the node proxy (which strips X-Service-Portal-* headers before returning
+	// responses to workloads).
+	CacheHeader = "X-Service-Portal-Cache"
+
+	// CacheBypass and CacheMiss report non-hit outcomes on portal responses.
+	CacheBypass = "bypass"
+	CacheMiss   = "miss"
+
+	portalHeaderPrefix = "X-Service-Portal-"
+	cacheHit           = "hit"
+	cacheHitL1         = "hit-l1"
+	cacheHitL2         = "hit-l2"
+)
 
 // Entry is a framed cache entry; Body is nil when returned from Store.Stat.
 type Entry struct {
-	Body    io.ReadSeekCloser
-	Size    int64
-	ModTime time.Time
+	Body        io.ReadSeekCloser
+	Size        int64
+	ModTime     time.Time
+	cacheStatus string
+}
+
+func (e Entry) cacheOutcome() string {
+	if e.cacheStatus != "" {
+		return e.cacheStatus
+	}
+	return cacheHit
 }
 
 // Store persists framed JSON metadata alongside a seekable body stream.
@@ -87,7 +111,8 @@ func HasAuth(r *http.Request) bool {
 	return r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != ""
 }
 
-// CopyHeaders copies non-hop-by-hop headers (RFC 7230) from src to dst.
+// CopyHeaders copies non-hop-by-hop headers (RFC 7230) from src to dst,
+// excluding internal X-Service-Portal-* headers.
 func CopyHeaders(dst, src http.Header) {
 	skip := make(map[string]struct{})
 	for _, v := range src.Values("Connection") {
@@ -101,6 +126,9 @@ func CopyHeaders(dst, src http.Header) {
 		ck := http.CanonicalHeaderKey(k)
 		switch ck {
 		case "Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Trailers", "Transfer-Encoding", "Upgrade":
+			continue
+		}
+		if strings.HasPrefix(ck, portalHeaderPrefix) {
 			continue
 		}
 		if _, ok := skip[ck]; !ok && len(vals) > 0 {

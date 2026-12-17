@@ -64,6 +64,8 @@ func (c *Config) InitDefaults() {
 type refMeta struct {
 	Size    int64       `json:"size"`
 	Headers http.Header `json:"headers,omitempty"`
+	entry   pullthrough.Entry
+	missed  bool
 }
 
 type refMetaKey struct{}
@@ -203,7 +205,11 @@ func (h *Handler) serveAllowed(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodHead {
 		meta := pullthrough.Meta{Headers: ref.Headers}
-		entry := pullthrough.Entry{Size: ref.Size}
+		entry := ref.entry
+		entry.Size = ref.Size
+		if ref.missed {
+			w.Header().Set(pullthrough.CacheHeader, pullthrough.CacheMiss)
+		}
 		pullthrough.ServeEntry(w, r, meta, entry)
 		return
 	}
@@ -281,6 +287,7 @@ func (h *Handler) cachedRef(ctx context.Context, key string, immutable bool) (*r
 	if meta.Size < 0 {
 		return nil, false
 	}
+	meta.entry = entry
 
 	return &meta, true
 }
@@ -375,6 +382,7 @@ func (h *Handler) fetchRef(ctx context.Context, key, target string, immutable bo
 	ref := &refMeta{
 		Size:    size,
 		Headers: hdr,
+		missed:  true,
 	}
 
 	// Persist immutable commit SHAs even when RefTTL == 0; skip writing mutable

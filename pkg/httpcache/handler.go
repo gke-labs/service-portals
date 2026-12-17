@@ -210,6 +210,9 @@ func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key string
 	if !ignoreTTL && !meta.Immutable && !h.now().Before(meta.ExpiresAt) {
 		return false
 	}
+	if ignoreTTL {
+		w.Header().Set(pullthrough.CacheHeader, pullthrough.CacheMiss)
+	}
 	pullthrough.ServeEntry(w, r, meta.Meta, entry)
 	return true
 }
@@ -365,6 +368,7 @@ func (h *Handler) expiryFor(hdr http.Header, rule cacheRule) (time.Time, bool) {
 func streamResponse(w http.ResponseWriter, r *http.Request, resp *http.Response) {
 	defer closeLogged(r.Context(), resp.Body)
 	pullthrough.CopyHeaders(w.Header(), resp.Header)
+	w.Header().Set(pullthrough.CacheHeader, pullthrough.CacheBypass)
 	w.WriteHeader(resp.StatusCode)
 	if r.Method != http.MethodHead {
 		if _, err := io.Copy(w, resp.Body); err != nil {
