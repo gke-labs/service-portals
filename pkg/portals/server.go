@@ -319,6 +319,7 @@ func Run(ctx context.Context, config Config) error {
 			}
 		}
 		pm.SetBindingStore(store)
+		pm.setActivityStore(newActivityStore())
 
 		// Security: The PodBindService gRPC API must bind exclusively to a private Unix domain
 		// socket reachable only by the proxy UID and root (mode 0600), never a TCP address.
