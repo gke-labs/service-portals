@@ -15,7 +15,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1099,6 +1101,137 @@ func TestResolvePodNetwork(t *testing.T) {
 		p := &portalPlugin{cfg: pluginConfig{proxyHost: "192.168.1.10", proxyHostV6: "fd00:10:244::1"}}
 		if _, err := p.resolvePodNetwork(t.Context(), makePod([]string{"10.244.0.5"}), hostLinks); err == nil {
 			t.Fatalf("expected error when IPv6 nsenter discovery runs on non-netns file")
+		}
+	})
+}
+
+func TestSynchronize_StaleAndHostNetworkSandboxes(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("skipping network namespace test on non-linux OS")
+	}
+
+	netnsDir := t.TempDir()
+	liveNetns := filepath.Join(netnsDir, "cni-live")
+	if err := os.WriteFile(liveNetns, nil, 0o600); err != nil {
+		t.Fatalf("write fake netns file: %v", err)
+	}
+	missingNetns := filepath.Join(netnsDir, "cni-gone")
+
+	makePod := func(id, runtimeHandler string, pid uint32, netns string, ips ...string) *api.PodSandbox {
+		pod := &api.PodSandbox{
+			Id: id, Uid: "uid-" + id, Namespace: "default", Name: id,
+			Pid: pid, Ips: ips, RuntimeHandler: runtimeHandler,
+			Labels: map[string]string{interceptLabelKey: interceptLabelVal},
+		}
+		if netns != "" {
+			pod.Linux = &api.LinuxPodSandbox{Namespaces: []*api.LinuxNamespace{{Type: "network", Path: netns}}}
+		}
+		return pod
+	}
+	livePod := makePod("pod-live", "runc", 100, liveNetns, "10.244.0.10")
+
+	newPlugin := func(adminURL string, linksErr, iptablesErr error) (*portalPlugin, *[][]string) {
+		var installed [][]string
+		return &portalPlugin{
+			cfg:        pluginConfig{proxyHost: "192.168.1.10", proxyPort: "8080", proxyHTTPSPort: "8443", proxyDNSPort: "1053", adminURL: adminURL},
+			pods:       make(map[string]podNetworkState),
+			activePods: make(map[string]portals.PodInfo),
+			hostLinksFn: func(context.Context) (map[string]string, error) {
+				return map[string]string{"cni-live": "veth-live"}, linksErr
+			},
+			runIptables: func(rules [][]string) error {
+				installed = append(installed, rules...)
+				return iptablesErr
+			},
+		}, &installed
+	}
+
+	t.Run("skips stopped, failed, and tearing-down sandboxes while syncing live pods", func(t *testing.T) {
+		var synced []portals.PodInfo
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&synced); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		exitedRunc := makePod("pod-exited-runc", "runc", 0, "")
+		exitedRunc.Linux = &api.LinuxPodSandbox{}
+		pods := []*api.PodSandbox{
+			livePod,
+			exitedRunc,
+			makePod("pod-failed-kata", "kata-clh", 0, "", "10.244.0.11"),
+			makePod("pod-teardown", "runc", 0, missingNetns),
+		}
+		containers := []*api.Container{
+			{Id: "c-live", PodSandboxId: "pod-live", State: api.ContainerState_CONTAINER_RUNNING},
+			{Id: "c-exited", PodSandboxId: "pod-exited-runc", State: api.ContainerState_CONTAINER_STOPPED},
+			{Id: "c-teardown", PodSandboxId: "pod-teardown", State: api.ContainerState_CONTAINER_STOPPED},
+		}
+
+		p, installed := newPlugin(srv.URL, nil, nil)
+		if _, err := p.Synchronize(t.Context(), pods, containers); err != nil {
+			t.Fatalf("Synchronize failed with stale sandboxes: %v", err)
+		}
+		if len(*installed) == 0 || len(synced) != 1 || synced[0].UID != "uid-pod-live" || len(p.pods) != 1 {
+			t.Fatalf("expected only pod-live installed and synced: rules=%d synced=%+v pods=%+v", len(*installed), synced, p.pods)
+		}
+	})
+
+	t.Run("fails closed on live hostNetwork pods and live pods with missing netns", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			pod        *api.PodSandbox
+			containers []*api.Container
+		}{
+			{name: "hostNetwork Pid>0", pod: makePod("hostnet-pid", "", 42, "", "192.168.1.10")},
+			{name: "hostNetwork running container", pod: makePod("hostnet-ctr", "", 0, ""), containers: []*api.Container{{Id: "c-1", PodSandboxId: "hostnet-ctr", State: api.ContainerState_CONTAINER_RUNNING}}},
+			{name: "same host netns", pod: makePod("same-netns", "", 0, "/proc/self/ns/net")},
+			{name: "missing netns Pid>0", pod: makePod("live-missing-pid", "", 42, missingNetns)},
+			{name: "missing netns running container", pod: makePod("live-missing-ctr", "", 0, missingNetns), containers: []*api.Container{{Id: "c-2", PodSandboxId: "live-missing-ctr", State: api.ContainerState_CONTAINER_RUNNING}}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p, _ := newPlugin("", nil, nil)
+				if _, err := p.Synchronize(t.Context(), []*api.PodSandbox{tc.pod}, tc.containers); err == nil {
+					t.Fatalf("expected Synchronize to fail closed for %s", tc.name)
+				}
+			})
+		}
+		if shouldSkipStaleSandbox(makePod("stale", "", 0, ""), 0, os.ErrNotExist) {
+			t.Fatalf("expected bare os.ErrNotExist not to be skipped")
+		}
+	})
+
+	t.Run("fails closed on node-wide failures", func(t *testing.T) {
+		errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}))
+		defer errSrv.Close()
+
+		for name, cfg := range map[string]*portalPlugin{
+			"listHostLinks": func() *portalPlugin { p, _ := newPlugin("", errors.New("ip link failed"), nil); return p }(),
+			"iptables":      func() *portalPlugin { p, _ := newPlugin("", nil, errors.New("iptables-restore failed")); return p }(),
+			"proxySync":     func() *portalPlugin { p, _ := newPlugin(errSrv.URL, nil, nil); return p }(),
+		} {
+			if _, err := cfg.Synchronize(t.Context(), []*api.PodSandbox{livePod}, nil); err == nil {
+				t.Errorf("expected Synchronize to fail on %s error", name)
+			}
+		}
+	})
+
+	t.Run("RunPodSandbox stays fail-closed on missing or host netns", func(t *testing.T) {
+		p, _ := newPlugin("", nil, nil)
+		for _, pod := range []*api.PodSandbox{
+			makePod("run-no-netns", "", 0, ""),
+			makePod("run-missing-netns", "", 0, missingNetns),
+			makePod("run-host-netns", "", 42, "/proc/self/ns/net"),
+		} {
+			if err := p.RunPodSandbox(t.Context(), pod); err == nil {
+				t.Errorf("expected RunPodSandbox to fail closed for %s", pod.Name)
+			}
 		}
 	})
 }
