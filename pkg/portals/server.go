@@ -306,6 +306,7 @@ func Run(ctx context.Context, config Config) error {
 	}
 
 	var store *portalsv1.BindingStore
+	var activity *activityStore
 	var adminSrv *http.Server
 	var adminListener net.Listener
 	var adminSockPath string
@@ -318,8 +319,9 @@ func Run(ctx context.Context, config Config) error {
 				return fmt.Errorf("failed to create binding store: %w", err)
 			}
 		}
+		activity = newActivityStore()
 		pm.SetBindingStore(store)
-		pm.setActivityStore(newActivityStore())
+		pm.setActivityStore(activity)
 
 		// Security: The PodBindService gRPC API must bind exclusively to a private Unix domain
 		// socket reachable only by the proxy UID and root (mode 0600), never a TCP address.
@@ -444,7 +446,9 @@ func Run(ctx context.Context, config Config) error {
 			signer = s
 		}
 
-		handler = NewEgressHandler(pm, store, transport, signer)
+		egressHandler := NewEgressHandler(pm, store, transport, signer)
+		egressHandler.setActivityStore(activity)
+		handler = egressHandler
 	} else if rulesDir != "" {
 		var fallbackHandler http.Handler
 		if fallback != nil {

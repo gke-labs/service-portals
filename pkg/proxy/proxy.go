@@ -114,10 +114,11 @@ func (p *HTTPProxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 // Forward sends req via transport and writes the upstream response to w.
 // It removes RFC 7230 hop-by-hop headers from both the request and response,
 // strips X-Forwarded-For from requests and internal X-Service-Portal-*
-// headers and trailers from responses, copies trailers, streams the body, and
-// tunnels HTTP 101 Switching Protocols upgrades for allowlisted protocols
-// (WebSocket and SPDY/3.1).
-func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripper) {
+// headers and trailers from responses (returning the stripped portal headers
+// under canonical header keys), copies trailers, streams the body, and tunnels
+// HTTP 101 Switching Protocols upgrades for allowlisted protocols (WebSocket
+// and SPDY/3.1).
+func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripper) http.Header {
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
@@ -126,12 +127,12 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 	if !isASCIIPrint(reqUpType) {
 		log.Printf("Proxy error: invalid upgrade protocol %q", reqUpType)
 		w.WriteHeader(http.StatusBadRequest)
-		return
+		return nil
 	}
 	if reqUpType != "" && !isAllowedUpgradeProtocol(reqUpType) {
 		log.Printf("Proxy error: upgrade protocol %q not allowed", reqUpType)
 		http.Error(w, "upgrade protocol not allowed", http.StatusForbidden)
-		return
+		return nil
 	}
 
 	// Remove hop-by-hop headers in request
@@ -155,12 +156,11 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 	if err != nil {
 		log.Printf("Proxy error: %v", err)
 		w.WriteHeader(http.StatusBadGateway)
-		return
+		return nil
 	}
 
 	if resp.StatusCode == http.StatusSwitchingProtocols {
-		handleUpgradeResponse(w, req, resp, reqUpType)
-		return
+		return handleUpgradeResponse(w, req, resp, reqUpType)
 	}
 
 	defer func() {
@@ -171,7 +171,7 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 
 	// Remove hop-by-hop headers and internal portal headers in response
 	removeHopByHopHeaders(resp.Header)
-	stripPortalHeaders(resp.Header)
+	stripped := stripPortalHeaders(resp.Header, nil)
 
 	for k, vv := range resp.Header {
 		for _, v := range vv {
@@ -204,7 +204,7 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 		if n > 0 {
 			if _, wErr := w.Write(buf[:n]); wErr != nil {
 				log.Printf("Error writing response body: %v", wErr)
-				return
+				return stripped
 			}
 			if isFlusher {
 				flusher.Flush()
@@ -219,7 +219,7 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 	}
 
 	// Drop internal portal trailers and copy remaining trailers after body
-	stripPortalHeaders(resp.Trailer)
+	stripped = stripPortalHeaders(resp.Trailer, stripped)
 	for k, vv := range resp.Trailer {
 		for _, v := range vv {
 			w.Header().Add(k, v)
@@ -227,6 +227,7 @@ func Forward(w http.ResponseWriter, req *http.Request, transport http.RoundTripp
 	}
 
 	log.Printf("Proxied %s %s -> %s", req.Method, req.URL, resp.Status)
+	return stripped
 }
 
 var errUpgradeCopyDone = errors.New("hijacked connection copy complete")
@@ -309,27 +310,27 @@ func upgradeRoundTripper(transport http.RoundTripper) (http.RoundTripper, func()
 	}
 }
 
-func handleUpgradeResponse(w http.ResponseWriter, req *http.Request, resp *http.Response, reqUpType string) {
+func handleUpgradeResponse(w http.ResponseWriter, req *http.Request, resp *http.Response, reqUpType string) http.Header {
 	resUpType := upgradeType(resp.Header)
 	if reqUpType == "" || !isASCIIPrint(resUpType) || !strings.EqualFold(reqUpType, resUpType) {
 		closeUpgradeConn("upgrade response body", resp.Body)
 		log.Printf("Proxy error: backend switched to protocol %q when %q was requested", resUpType, reqUpType)
 		w.WriteHeader(http.StatusBadGateway)
-		return
+		return nil
 	}
 	backConn, ok := resp.Body.(io.ReadWriteCloser)
 	if !ok {
 		closeUpgradeConn("upgrade response body", resp.Body)
 		log.Printf("Proxy error: 101 switching protocols response with non-writable body")
 		w.WriteHeader(http.StatusBadGateway)
-		return
+		return nil
 	}
 	conn, brw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		closeUpgradeConn("upgrade backend connection", backConn)
 		log.Printf("Proxy error: hijack failed on protocol switch: %v", err)
 		w.WriteHeader(http.StatusBadGateway)
-		return
+		return nil
 	}
 
 	closeConns := sync.OnceFunc(func() {
@@ -342,7 +343,7 @@ func handleUpgradeResponse(w http.ResponseWriter, req *http.Request, resp *http.
 		closeConns()
 	}()
 
-	stripPortalHeaders(resp.Header)
+	stripped := stripPortalHeaders(resp.Header, nil)
 	for k, vv := range resp.Header {
 		w.Header()[k] = append(w.Header()[k], vv...)
 	}
@@ -350,11 +351,11 @@ func handleUpgradeResponse(w http.ResponseWriter, req *http.Request, resp *http.
 	resp.Body = nil
 	if err := resp.Write(brw); err != nil {
 		log.Printf("Proxy error: writing upgrade response: %v", err)
-		return
+		return stripped
 	}
 	if err := brw.Flush(); err != nil {
 		log.Printf("Proxy error: flushing upgrade response: %v", err)
-		return
+		return stripped
 	}
 
 	var userReader io.Reader = conn
@@ -368,6 +369,7 @@ func handleUpgradeResponse(w http.ResponseWriter, req *http.Request, resp *http.
 		<-errc
 	}
 	log.Printf("Proxied upgrade %s %s (%s) -> %s", req.Method, req.URL, reqUpType, resp.Status)
+	return stripped
 }
 
 const portalHeaderPrefix = "X-Service-Portal-"
@@ -376,12 +378,20 @@ func isPortalHeader(name string) bool {
 	return len(name) >= len(portalHeaderPrefix) && strings.EqualFold(name[:len(portalHeaderPrefix)], portalHeaderPrefix)
 }
 
-func stripPortalHeaders(h http.Header) {
-	for k := range h {
+func stripPortalHeaders(h, dst http.Header) http.Header {
+	for k, vv := range h {
 		if isPortalHeader(k) {
 			delete(h, k)
+			if len(vv) > 0 {
+				if dst == nil {
+					dst = make(http.Header)
+				}
+				ck := http.CanonicalHeaderKey(k)
+				dst[ck] = append(dst[ck], vv...)
+			}
 		}
 	}
+	return dst
 }
 
 func closeUpgradeConn(label string, c io.Closer) {
