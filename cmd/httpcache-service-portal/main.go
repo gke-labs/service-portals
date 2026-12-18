@@ -16,155 +16,19 @@ package main
 
 import (
 	"context"
-	"errors"
-	"flag"
-	"fmt"
-	"io"
 	"log"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/gke-labs/service-portals/pkg/httpcache"
-	"github.com/gke-labs/service-portals/pkg/pullthrough"
-	"github.com/gke-labs/service-portals/pkg/pullthrough/cachestore"
 )
-
-type options struct {
-	listenAddr     string
-	allowedHosts   string
-	plainHTTPHosts string
-	cacheCfg       cachestore.Config
-	httpCfg        httpcache.Config
-}
-
-func parseFlags(args []string, output io.Writer) (options, error) {
-	var opts options
-	opts.cacheCfg.InitDefaults()
-	opts.cacheCfg.Disk.Dir = "/cache"
-	opts.httpCfg.InitDefaults()
-
-	fs := flag.NewFlagSet("httpcache-service-portal", flag.ContinueOnError)
-	if output != nil {
-		fs.SetOutput(output)
-	}
-	fs.StringVar(&opts.listenAddr, "listen-addr", ":8080", "Address to listen on")
-	opts.cacheCfg.AddFlags(fs)
-	fs.Int64Var(&opts.httpCfg.MaxObjectBytes, "max-object-bytes", opts.httpCfg.MaxObjectBytes, "Maximum size in bytes of a single cached object (0 bounds by max cache size)")
-	fs.StringVar(&opts.allowedHosts, "allowed-hosts", "", "Comma-separated allowed upstream hostnames (fail-closed if empty)")
-	fs.StringVar(&opts.plainHTTPHosts, "plain-http-hosts", "", "Comma-separated subset of allowed hosts served over plain http://")
-	fs.DurationVar(&opts.httpCfg.DefaultTTL, "default-ttl", opts.httpCfg.DefaultTTL, "Default cache TTL when upstream omits Cache-Control max-age")
-	fs.StringVar(&opts.httpCfg.UpstreamScheme, "upstream-scheme", opts.httpCfg.UpstreamScheme, "Upstream URL scheme (http or https)")
-	return opts, fs.Parse(args)
-}
-
-func newHandler(ctx context.Context, opts options) (http.Handler, error) {
-	var allowEntries []string
-	if opts.allowedHosts != "" {
-		allowEntries = []string{opts.allowedHosts}
-	}
-	allowed, err := pullthrough.ParseAllowlist(allowEntries)
-	if err != nil {
-		return nil, fmt.Errorf("parsing --allowed-hosts: %w", err)
-	}
-
-	var plainHTTP *pullthrough.Allowlist
-	if opts.plainHTTPHosts != "" {
-		plainHTTP, err = pullthrough.ParseAllowlist([]string{opts.plainHTTPHosts})
-		if err != nil {
-			return nil, fmt.Errorf("parsing --plain-http-hosts: %w", err)
-		}
-	}
-
-	store, err := cachestore.New(ctx, opts.cacheCfg)
-	if err != nil {
-		return nil, fmt.Errorf("initializing cache store: %w", err)
-	}
-
-	httpCfg := opts.httpCfg
-	httpCfg.AllowedHosts = allowed
-	httpCfg.PlainHTTPHosts = plainHTTP
-	httpCfg.Store = store
-	cacheHandler, err := httpcache.NewHandler(httpCfg)
-	if err != nil {
-		return nil, fmt.Errorf("initializing httpcache handler: %w", err)
-	}
-	if len(allowEntries) == 0 {
-		log.Printf("httpcache-service-portal: --allowed-hosts is empty; all upstream hosts will be denied")
-	}
-
-	// Serve /healthz directly without ServeMux path cleaning or Host allowlist checks.
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/healthz" {
-			cacheHandler.ServeHTTP(w, r)
-			return
-		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodGet {
-			if _, err := fmt.Fprintln(w, "ok"); err != nil {
-				log.Printf("httpcache-service-portal: writing healthz response: %v", err)
-			}
-		}
-	}), nil
-}
-
-func run(ctx context.Context) error {
-	opts, err := parseFlags(os.Args[1:], os.Stderr)
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return err
-	}
-
-	handler, err := newHandler(ctx, opts)
-	if err != nil {
-		return err
-	}
-
-	srv := &http.Server{
-		Addr:              opts.listenAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-
-	shutdownDone := make(chan error, 1)
-	serveDone := make(chan struct{})
-	defer close(serveDone)
-	go func() {
-		select {
-		case <-ctx.Done():
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			shutdownDone <- srv.Shutdown(shutdownCtx)
-		case <-serveDone:
-		}
-	}()
-
-	log.Printf("httpcache-service-portal listening on %s (cache: %s, remote: %q)", opts.listenAddr, opts.cacheCfg.Disk.Dir, opts.cacheCfg.RemoteURL)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	if ctx.Err() != nil {
-		if err := <-shutdownDone; err != nil {
-			return fmt.Errorf("shutting down server: %w", err)
-		}
-	}
-	return nil
-}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := run(ctx)
+	var cfg httpcache.Config
+	cfg.InitDefaults()
+	err := httpcache.Run(ctx, "httpcache-service-portal", os.Args[1:], cfg)
 	stop()
 	if err != nil {
 		log.Fatal(err)

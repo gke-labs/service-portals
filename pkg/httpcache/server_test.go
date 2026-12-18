@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
+package httpcache
 
 import (
 	"context"
@@ -23,16 +23,15 @@ import (
 	"time"
 
 	"github.com/gke-labs/service-portals/pkg/diskcache"
-	"github.com/gke-labs/service-portals/pkg/httpcache"
 )
 
 func TestParseFlags(t *testing.T) {
 	var wantDisk diskcache.Config
 	wantDisk.InitDefaults()
-	var wantHTTP httpcache.Config
+	var wantHTTP Config
 	wantHTTP.InitDefaults()
 
-	defaults, err := parseFlags(nil, io.Discard)
+	defaults, err := parseFlags("httpcache-service-portal", nil, wantHTTP, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags(defaults): %v", err)
 	}
@@ -64,7 +63,7 @@ func TestParseFlags(t *testing.T) {
 		t.Errorf("upstreamScheme = %q, want %q", defaults.httpCfg.UpstreamScheme, wantHTTP.UpstreamScheme)
 	}
 
-	custom, err := parseFlags([]string{
+	custom, err := parseFlags("httpcache-service-portal", []string{
 		"--listen-addr=:9090",
 		"--cache-dir=/tmp/http-cache",
 		"--max-cache-bytes=2048",
@@ -74,7 +73,7 @@ func TestParseFlags(t *testing.T) {
 		"--plain-http-hosts=deb.debian.org",
 		"--default-ttl=30s",
 		"--upstream-scheme=http",
-	}, io.Discard)
+	}, wantHTTP, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags(custom): %v", err)
 	}
@@ -105,10 +104,32 @@ func TestParseFlags(t *testing.T) {
 	if custom.httpCfg.UpstreamScheme != "http" {
 		t.Errorf("upstreamScheme = %q, want http", custom.httpCfg.UpstreamScheme)
 	}
+
+	// Base Config defaults are preserved when flags are omitted and overridden when passed.
+	base := wantHTTP
+	base.DefaultTTL = 2 * time.Minute
+	base.MaxObjectBytes = 4096
+	base.Client.AllowPrivateIPs = true
+	gotBase, err := parseFlags("custom-portal", nil, base, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags(base): %v", err)
+	}
+	if gotBase.httpCfg.DefaultTTL != 2*time.Minute || gotBase.httpCfg.MaxObjectBytes != 4096 || !gotBase.httpCfg.Client.AllowPrivateIPs {
+		t.Errorf("base defaults not preserved: %+v", gotBase.httpCfg)
+	}
+	gotOverride, err := parseFlags("custom-portal", []string{"--default-ttl=10s"}, base, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags(override): %v", err)
+	}
+	if gotOverride.httpCfg.DefaultTTL != 10*time.Second || gotOverride.httpCfg.MaxObjectBytes != 4096 || !gotOverride.httpCfg.Client.AllowPrivateIPs {
+		t.Errorf("override did not preserve untouched base fields: %+v", gotOverride.httpCfg)
+	}
 }
 
-func TestNewHandlerValidation(t *testing.T) {
+func TestNewServerHandlerValidation(t *testing.T) {
 	dir := t.TempDir()
+	var baseCfg Config
+	baseCfg.InitDefaults()
 	cases := []struct {
 		name string
 		args []string
@@ -126,26 +147,29 @@ func TestNewHandlerValidation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			opts, err := parseFlags(tc.args, io.Discard)
+			opts, err := parseFlags("httpcache-service-portal", tc.args, baseCfg, io.Discard)
 			if err != nil {
 				t.Fatalf("parseFlags(%v): %v", tc.args, err)
 			}
-			if _, err := newHandler(t.Context(), opts); err == nil {
-				t.Fatalf("newHandler(%s) succeeded, want error", tc.name)
+			if _, err := newServerHandler(t.Context(), "httpcache-service-portal", opts); err == nil {
+				t.Fatalf("newServerHandler(%s) succeeded, want error", tc.name)
 			}
 		})
 	}
 }
 
 func TestHealthzAndHandlerWiring(t *testing.T) {
+	var baseCfg Config
+	baseCfg.InitDefaults()
+
 	t.Run("empty allowed-hosts fails closed while healthz succeeds", func(t *testing.T) {
-		opts, err := parseFlags([]string{"--cache-dir=" + t.TempDir()}, io.Discard)
+		opts, err := parseFlags("httpcache-service-portal", []string{"--cache-dir=" + t.TempDir()}, baseCfg, io.Discard)
 		if err != nil {
 			t.Fatalf("parseFlags: %v", err)
 		}
-		h, err := newHandler(t.Context(), opts)
+		h, err := newServerHandler(t.Context(), "httpcache-service-portal", opts)
 		if err != nil {
-			t.Fatalf("newHandler: %v", err)
+			t.Fatalf("newServerHandler: %v", err)
 		}
 
 		// Simulate kubelet readiness probe hitting /healthz with a pod IP Host header.
@@ -182,17 +206,17 @@ func TestHealthzAndHandlerWiring(t *testing.T) {
 	})
 
 	t.Run("allowed-hosts enforced by httpcache handler", func(t *testing.T) {
-		opts, err := parseFlags([]string{
+		opts, err := parseFlags("httpcache-service-portal", []string{
 			"--cache-dir=" + t.TempDir(),
 			"--allowed-hosts=deb.debian.org,*.k8s.io",
 			"--plain-http-hosts=deb.debian.org",
-		}, io.Discard)
+		}, baseCfg, io.Discard)
 		if err != nil {
 			t.Fatalf("parseFlags: %v", err)
 		}
-		h, err := newHandler(t.Context(), opts)
+		h, err := newServerHandler(t.Context(), "httpcache-service-portal", opts)
 		if err != nil {
-			t.Fatalf("newHandler: %v", err)
+			t.Fatalf("newServerHandler: %v", err)
 		}
 
 		req := httptest.NewRequest(http.MethodGet, "/file", nil)
@@ -225,4 +249,19 @@ func TestHealthzAndHandlerWiring(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRunGracefulShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	var baseCfg Config
+	baseCfg.InitDefaults()
+	err := Run(ctx, "test-portal", []string{
+		"--listen-addr=127.0.0.1:0",
+		"--cache-dir=" + t.TempDir(),
+	}, baseCfg)
+	if err != nil {
+		t.Fatalf("Run with canceled context returned error: %v", err)
+	}
 }
