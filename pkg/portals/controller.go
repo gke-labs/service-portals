@@ -24,9 +24,12 @@ import (
 	portalsv1 "github.com/gke-labs/service-portals/pkg/portals/v1"
 	"github.com/gke-labs/service-portals/pkg/scoped"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type controllerClientConfig struct {
@@ -35,6 +38,7 @@ type controllerClientConfig struct {
 	caCertPath string
 	pm         *PodMap
 	store      *portalsv1.BindingStore
+	activity   *activityStore
 }
 
 func runControllerClient(ctx context.Context, cfg controllerClientConfig) {
@@ -157,6 +161,11 @@ func handleStream(ctx context.Context, stream portalsv1.NodeStreamService_Stream
 					continue
 				}
 				out = &portalsv1.NodeMessage{Payload: &portalsv1.NodeMessage_GetAnswer_{GetAnswer_: handleGet(ctx, cfg.pm, cfg.store, p.Get)}}
+			case *portalsv1.ControllerMessage_GetActivity:
+				if p.GetActivity == nil {
+					continue
+				}
+				out = &portalsv1.NodeMessage{Payload: &portalsv1.NodeMessage_GetActivityAnswer{GetActivityAnswer: handleGetActivity(cfg.activity, p.GetActivity)}}
 			default:
 				continue
 			}
@@ -203,6 +212,59 @@ func handleGet(ctx context.Context, pm *PodMap, store *portalsv1.BindingStore, r
 	}
 	ans.Response = resp
 	return ans
+}
+
+func handleGetActivity(activity *activityStore, req *portalsv1.ControllerGetActivity) *portalsv1.GetActivityAnswer {
+	ans := &portalsv1.GetActivityAnswer{RequestId: req.GetRequestId()}
+	resp, err := getActivityResponse(activity, req.GetRequest())
+	if err != nil {
+		ans.Error = status.Convert(err).Message()
+		return ans
+	}
+	ans.Response = resp
+	return ans
+}
+
+func getActivityResponse(activity *activityStore, req *portalsv1.GetActivityRequest) (*portalsv1.GetActivityResponse, error) {
+	if req == nil || req.GetPodUid() == "" {
+		return nil, status.Error(codes.InvalidArgument, "pod_uid cannot be empty")
+	}
+	if req.GetLimit() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "limit cannot be negative")
+	}
+	resp := &portalsv1.GetActivityResponse{PodUid: req.GetPodUid()}
+	if activity == nil {
+		return resp, nil
+	}
+	entries, nextSeq, dropped := activity.Query(req.GetPodUid(), req.GetSinceSeq(), int(req.GetLimit()))
+	resp.NextSeq, resp.DroppedCount = nextSeq, dropped
+	if len(entries) > 0 {
+		resp.Entries = make([]*portalsv1.ActivityEntry, len(entries))
+		for i, e := range entries {
+			pe := &portalsv1.ActivityEntry{
+				Seq:           e.Seq,
+				Protocol:      e.Protocol,
+				Action:        e.Action,
+				Method:        e.Method,
+				Url:           e.URL,
+				StatusCode:    int32(e.StatusCode),
+				ResponseBytes: e.ResponseBytes,
+				BackendUrl:    e.BackendURL,
+				Reason:        e.Reason,
+				DnsName:       e.DNSName,
+				DnsType:       e.DNSType,
+				Metadata:      e.Metadata,
+			}
+			if !e.Timestamp.IsZero() {
+				pe.Timestamp = timestamppb.New(e.Timestamp)
+			}
+			if e.Duration != 0 {
+				pe.Duration = durationpb.New(e.Duration)
+			}
+			resp.Entries[i] = pe
+		}
+	}
+	return resp, nil
 }
 
 func extractPodUID(push *portalsv1.ControllerPush) string {

@@ -43,7 +43,7 @@ func TestServePodBindService_Lifecycle(t *testing.T) {
 		t.Fatalf("failed to create BindingStore: %v", err)
 	}
 
-	stop, err := servePodBindService(sockPath, store)
+	stop, err := servePodBindService(sockPath, store, nil)
 	if err != nil {
 		t.Fatalf("servePodBindService failed: %v", err)
 	}
@@ -191,6 +191,48 @@ func TestServePodBindService_Lifecycle(t *testing.T) {
 	}
 }
 
+func TestServePodBindService_GetActivity(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "bind.sock")
+	store, err := portalsv1.NewBindingStore("")
+	if err != nil {
+		t.Fatalf("failed to create BindingStore: %v", err)
+	}
+	activity := newActivityStore()
+	stop, err := servePodBindService(sockPath, store, activity)
+	if err != nil {
+		t.Fatalf("servePodBindService failed: %v", err)
+	}
+	defer stop()
+
+	conn, err := grpc.NewClient(
+		"passthrough:///unix",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+		}),
+	)
+	if err != nil {
+		t.Fatalf("failed to dial gRPC unix socket: %v", err)
+	}
+	defer conn.Close()
+
+	client := portalsv1.NewPodBindServiceClient(conn)
+	activity.Record("pod-1", activityEntry{Protocol: "http", Action: "allow", Method: "GET", URL: "http://api.example.com/v1?k=1", StatusCode: 200})
+	activity.Record("pod-1", activityEntry{Protocol: "dns", Action: "allow", DNSName: "api.example.com", DNSType: "A"})
+
+	actResp, err := client.GetActivity(t.Context(), &portalsv1.GetActivityRequest{PodUid: "pod-1", Limit: 1})
+	if err != nil || len(actResp.GetEntries()) != 1 || actResp.GetNextSeq() != 2 || actResp.GetEntries()[0].GetUrl() != "http://api.example.com/v1?k=1" {
+		t.Fatalf("local GetActivity page 1 = %+v, err=%v", actResp, err)
+	}
+	actResp2, err := client.GetActivity(t.Context(), &portalsv1.GetActivityRequest{PodUid: "pod-1", SinceSeq: actResp.GetNextSeq()})
+	if err != nil || len(actResp2.GetEntries()) != 1 || actResp2.GetEntries()[0].GetDnsName() != "api.example.com" {
+		t.Fatalf("local GetActivity page 2 = %+v, err=%v", actResp2, err)
+	}
+	if _, err := client.GetActivity(t.Context(), &portalsv1.GetActivityRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("empty pod_uid GetActivity code = %v, want InvalidArgument", status.Code(err))
+	}
+}
+
 func TestServePodBindService_RejectsNonAbsolutePath(t *testing.T) {
 	store, err := portalsv1.NewBindingStore("")
 	if err != nil {
@@ -215,7 +257,7 @@ func TestServePodBindService_RejectsNonAbsolutePath(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stop, err := servePodBindService(tt.path, store)
+			stop, err := servePodBindService(tt.path, store, nil)
 			if err == nil {
 				stop()
 				t.Fatalf("expected error serving PodBindService with non-absolute path %q, got nil", tt.path)

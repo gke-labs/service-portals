@@ -1238,3 +1238,109 @@ func TestServer_Get(t *testing.T) {
 		t.Fatalf("pending gets = %d, want 0", remaining)
 	}
 }
+
+func replyActivity(stream portalsv1.NodeStreamService_StreamClient, ans *portalsv1.GetActivityAnswer) <-chan error {
+	errCh := make(chan error, 1)
+	go func() {
+		msg, err := stream.Recv()
+		if err != nil {
+			errCh <- err
+			return
+		}
+		ans.RequestId = msg.GetGetActivity().GetRequestId()
+		errCh <- stream.Send(&portalsv1.NodeMessage{
+			Payload: &portalsv1.NodeMessage_GetActivityAnswer{GetActivityAnswer: ans},
+		})
+	}()
+	return errCh
+}
+
+func waitForNodeStream(t *testing.T, s *Server, node string) {
+	t.Helper()
+	for range 50 {
+		s.mu.Lock()
+		ok := s.nodes[node] != nil
+		s.mu.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for node %q stream", node)
+}
+
+func TestServer_GetActivity(t *testing.T) {
+	lookup := &fakeLookup{}
+	lookup.set("pod-1", "node-1")
+	lookup.set("pod-offline", "node-offline")
+	s, client := startTestServer(t, lookup, 80*time.Millisecond)
+
+	if _, err := s.GetActivity(t.Context(), &portalsv1.GetActivityRequest{PodUid: "pod-unknown"}); !errors.Is(err, ErrPodNotScheduled) {
+		t.Fatalf("unknown err = %v, want ErrPodNotScheduled", err)
+	}
+	if _, err := s.GetActivity(t.Context(), &portalsv1.GetActivityRequest{PodUid: "pod-offline"}); !errors.Is(err, ErrNodeDisconnected) {
+		t.Fatalf("offline err = %v, want ErrNodeDisconnected", err)
+	}
+
+	stream, cancel := openStream(t, client, "node-1", "")
+	defer cancel()
+	waitForNodeStream(t, s, "node-1")
+
+	errCh := replyActivity(stream, &portalsv1.GetActivityAnswer{Response: &portalsv1.GetActivityResponse{
+		PodUid:       "pod-1",
+		Entries:      []*portalsv1.ActivityEntry{{Seq: 3, Url: "http://example.com/?q=1"}},
+		NextSeq:      4,
+		DroppedCount: 1,
+	}})
+	resp, err := s.GetActivity(t.Context(), &portalsv1.GetActivityRequest{PodUid: "pod-1", SinceSeq: 3, Limit: 5})
+	if err != nil || resp.GetNextSeq() != 4 || resp.GetDroppedCount() != 1 || len(resp.GetEntries()) != 1 {
+		t.Fatalf("GetActivity got resp=%+v err=%v", resp, err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("node stream reply failed: %v", err)
+	}
+}
+
+func TestServer_GetActivity_Errors(t *testing.T) {
+	lookup := &fakeLookup{}
+	lookup.set("pod-1", "node-1")
+	s, client := startTestServer(t, lookup, 80*time.Millisecond)
+
+	stream, cancel := openStream(t, client, "node-1", "")
+	defer cancel()
+	waitForNodeStream(t, s, "node-1")
+
+	errCh := replyActivity(stream, &portalsv1.GetActivityAnswer{Error: "bad req"})
+	if _, err := s.GetActivity(t.Context(), &portalsv1.GetActivityRequest{PodUid: "pod-1"}); err == nil || err.Error() != "bad req" {
+		t.Fatalf("node error = %v, want %q", err, "bad req")
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("node stream reply failed: %v", err)
+	}
+
+	if _, err := s.GetActivity(t.Context(), &portalsv1.GetActivityRequest{PodUid: "pod-1"}); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("timeout err = %v, want ErrTimeout", err)
+	}
+	if _, err := stream.Recv(); err != nil {
+		t.Fatalf("drain timed-out query failed: %v", err)
+	}
+
+	recvDone := make(chan error, 1)
+	go func() {
+		_, err := stream.Recv()
+		cancel()
+		recvDone <- err
+	}()
+	if _, err := s.GetActivity(t.Context(), &portalsv1.GetActivityRequest{PodUid: "pod-1"}); !errors.Is(err, ErrNodeDisconnected) {
+		t.Fatalf("disconnect err = %v, want ErrNodeDisconnected", err)
+	}
+	if err := <-recvDone; err != nil {
+		t.Fatalf("stream.Recv before disconnect failed: %v", err)
+	}
+	s.mu.Lock()
+	remaining := len(s.gets)
+	s.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("pending gets = %d, want 0", remaining)
+	}
+}

@@ -108,11 +108,20 @@ type Config struct {
 	DefaultAction     string
 }
 
+type localBindServer struct {
+	*portalsv1.BindingStore
+	activity *activityStore
+}
+
+func (s *localBindServer) GetActivity(_ context.Context, req *portalsv1.GetActivityRequest) (*portalsv1.GetActivityResponse, error) {
+	return getActivityResponse(s.activity, req)
+}
+
 // servePodBindService starts a gRPC server hosting PodBindService on a private Unix domain socket.
 // The socket is chmod 0600 (only accessible by proxy UID and root). Secret values are never logged;
 // no message-logging interceptors are installed. Failing to create the socket or set its mode
 // fails closed and stops startup.
-func servePodBindService(sockPath string, store *portalsv1.BindingStore) (func(), error) {
+func servePodBindService(sockPath string, store *portalsv1.BindingStore, activity *activityStore) (func(), error) {
 	if store == nil {
 		return nil, errors.New("cannot serve PodBindService with nil BindingStore")
 	}
@@ -146,7 +155,7 @@ func servePodBindService(sockPath string, store *portalsv1.BindingStore) (func()
 	}
 
 	grpcServer := grpc.NewServer()
-	portalsv1.RegisterPodBindServiceServer(grpcServer, store)
+	portalsv1.RegisterPodBindServiceServer(grpcServer, &localBindServer{BindingStore: store, activity: activity})
 
 	go func() {
 		log.Printf("Starting PodBindService gRPC server on unix socket %s", sockPath)
@@ -334,7 +343,7 @@ func Run(ctx context.Context, config Config) error {
 			bindSockPath = DefaultBindSocketPath
 		}
 
-		stopBind, err := servePodBindService(bindSockPath, store)
+		stopBind, err := servePodBindService(bindSockPath, store, activity)
 		if err != nil {
 			return fmt.Errorf("failed to start PodBindService: %w", err)
 		}
@@ -362,6 +371,7 @@ func Run(ctx context.Context, config Config) error {
 				caCertPath: controllerCACertPath,
 				pm:         pm,
 				store:      store,
+				activity:   activity,
 			})
 		}
 

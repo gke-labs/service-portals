@@ -47,6 +47,8 @@ type fakeControllerServer struct {
 	pushCh     chan *portalsv1.ControllerPush
 	getCh      chan *portalsv1.ControllerGet
 	getAnsCh   chan *portalsv1.GetAnswer
+	actCh      chan *portalsv1.ControllerGetActivity
+	actAnsCh   chan *portalsv1.GetActivityAnswer
 	dropStream chan struct{}
 }
 
@@ -57,6 +59,8 @@ func newFakeControllerServer() *fakeControllerServer {
 		pushCh:     make(chan *portalsv1.ControllerPush, 10),
 		getCh:      make(chan *portalsv1.ControllerGet, 10),
 		getAnsCh:   make(chan *portalsv1.GetAnswer, 10),
+		actCh:      make(chan *portalsv1.ControllerGetActivity, 10),
+		actAnsCh:   make(chan *portalsv1.GetActivityAnswer, 10),
 		dropStream: make(chan struct{}, 1),
 	}
 }
@@ -88,6 +92,8 @@ func (s *fakeControllerServer) Stream(stream portalsv1.NodeStreamService_StreamS
 				s.answerCh <- payload.Answer
 			case *portalsv1.NodeMessage_GetAnswer_:
 				s.getAnsCh <- payload.GetAnswer_
+			case *portalsv1.NodeMessage_GetActivityAnswer:
+				s.actAnsCh <- payload.GetActivityAnswer
 			}
 		}
 	}()
@@ -109,6 +115,12 @@ func (s *fakeControllerServer) Stream(stream portalsv1.NodeStreamService_StreamS
 		case get := <-s.getCh:
 			if err := stream.Send(&portalsv1.ControllerMessage{
 				Payload: &portalsv1.ControllerMessage_Get{Get: get},
+			}); err != nil {
+				return err
+			}
+		case act := <-s.actCh:
+			if err := stream.Send(&portalsv1.ControllerMessage{
+				Payload: &portalsv1.ControllerMessage_GetActivity{GetActivity: act},
 			}); err != nil {
 				return err
 			}
@@ -730,5 +742,95 @@ func TestRun_ControllerConfigValidation(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErrSub, err)
 			}
 		})
+	}
+}
+
+func startFakeControllerStream(t *testing.T, pm *PodMap, store *portalsv1.BindingStore, activity *activityStore) *fakeControllerServer {
+	t.Helper()
+	caCertPath, serverCertPath, serverKeyPath := generateTestCertificates(t)
+	serverCert, err := tls.LoadX509KeyPair(serverCertPath, serverKeyPath)
+	if err != nil {
+		t.Fatalf("loading server key pair: %v", err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening on TCP: %v", err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+
+	fc := newFakeControllerServer()
+	grpcServer := grpc.NewServer(grpc.Creds(credentials.NewServerTLSFromCert(&serverCert)))
+	portalsv1.RegisterNodeStreamServiceServer(grpcServer, fc)
+	go func() { _ = grpcServer.Serve(l) }()
+	t.Cleanup(grpcServer.Stop)
+
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("test-token"), 0600); err != nil {
+		t.Fatalf("writing token: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	go runControllerClient(ctx, controllerClientConfig{
+		addr: l.Addr().String(), tokenPath: tokenPath, caCertPath: caCertPath,
+		pm: pm, store: store, activity: activity,
+	})
+	select {
+	case <-fc.declCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial node declaration")
+	}
+	return fc
+}
+
+func TestControllerClient_GetActivity(t *testing.T) {
+	store, err := portalsv1.NewBindingStore("")
+	if err != nil {
+		t.Fatalf("failed to create BindingStore: %v", err)
+	}
+	activity := newActivityStore()
+	activity.perPodCap = 2
+	activity.Record("pod-1", activityEntry{Protocol: "http", Action: "allow", URL: "http://evicted.test/"})
+	activity.Record("pod-1", activityEntry{
+		Protocol: "https", Action: "allow", Method: "GET", URL: "https://cache.test/pkg?v=1",
+		BackendURL: "http://portal.svc", StatusCode: 200, Duration: 25 * time.Millisecond, ResponseBytes: 42,
+		Metadata: map[string]string{"X-Service-Portal-Cache": "hit"},
+	})
+	activity.Record("pod-1", activityEntry{
+		Protocol: "dns", Action: "nxdomain", Reason: "denied", DNSName: "blocked.test", DNSType: "A",
+	})
+
+	fc := startFakeControllerStream(t, NewPodMap(), store, activity)
+	sendAct := func(reqID string, req *portalsv1.GetActivityRequest) *portalsv1.GetActivityAnswer {
+		t.Helper()
+		fc.actCh <- &portalsv1.ControllerGetActivity{RequestId: reqID, Request: req}
+		select {
+		case ans := <-fc.actAnsCh:
+			if ans.GetRequestId() != reqID {
+				t.Fatalf("act request_id = %q, want %q", ans.GetRequestId(), reqID)
+			}
+			return ans
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for activity %s answer", reqID)
+			return nil
+		}
+	}
+
+	a1 := sendAct("act-1", &portalsv1.GetActivityRequest{PodUid: "pod-1", Limit: 1})
+	if a1.GetError() != "" || len(a1.GetResponse().GetEntries()) != 1 || a1.GetResponse().GetNextSeq() != 3 || a1.GetResponse().GetDroppedCount() != 1 {
+		t.Fatalf("unexpected first activity page: %+v", a1)
+	}
+	e1 := a1.GetResponse().GetEntries()[0]
+	if e1.GetSeq() != 2 || e1.GetUrl() != "https://cache.test/pkg?v=1" || e1.GetBackendUrl() != "http://portal.svc" ||
+		e1.GetStatusCode() != 200 || e1.GetDuration().AsDuration() != 25*time.Millisecond ||
+		e1.GetResponseBytes() != 42 || e1.GetMetadata()["X-Service-Portal-Cache"] != "hit" || e1.GetTimestamp() == nil {
+		t.Fatalf("unexpected first activity entry: %+v", e1)
+	}
+	a2 := sendAct("act-2", &portalsv1.GetActivityRequest{PodUid: "pod-1", SinceSeq: a1.GetResponse().GetNextSeq()})
+	if a2.GetError() != "" || len(a2.GetResponse().GetEntries()) != 1 || a2.GetResponse().GetEntries()[0].GetDnsName() != "blocked.test" ||
+		a2.GetResponse().GetEntries()[0].GetDnsType() != "A" || a2.GetResponse().GetEntries()[0].GetReason() != "denied" {
+		t.Fatalf("unexpected second activity page: %+v", a2)
+	}
+	if aErr := sendAct("act-err", &portalsv1.GetActivityRequest{}); aErr.GetError() == "" || aErr.GetResponse() != nil {
+		t.Fatalf("expected error for empty pod_uid activity, got %+v", aErr)
 	}
 }

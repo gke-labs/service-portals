@@ -35,11 +35,12 @@ import (
 )
 
 type fakeCore struct {
-	mu     sync.Mutex
-	pushes []*portalsv1.ControllerPush
-	waits  []bool
-	pushFn func(ctx context.Context, push *portalsv1.ControllerPush, wait bool) (*portalsv1.PushAnswer, error)
-	getFn  func(ctx context.Context, podUID string) (*portalsv1.GetResponse, error)
+	mu            sync.Mutex
+	pushes        []*portalsv1.ControllerPush
+	waits         []bool
+	pushFn        func(ctx context.Context, push *portalsv1.ControllerPush, wait bool) (*portalsv1.PushAnswer, error)
+	getFn         func(ctx context.Context, podUID string) (*portalsv1.GetResponse, error)
+	getActivityFn func(ctx context.Context, req *portalsv1.GetActivityRequest) (*portalsv1.GetActivityResponse, error)
 }
 
 func (f *fakeCore) Get(ctx context.Context, podUID string) (*portalsv1.GetResponse, error) {
@@ -50,6 +51,16 @@ func (f *fakeCore) Get(ctx context.Context, podUID string) (*portalsv1.GetRespon
 		return fn(ctx, podUID)
 	}
 	return &portalsv1.GetResponse{PodUid: podUID}, nil
+}
+
+func (f *fakeCore) GetActivity(ctx context.Context, req *portalsv1.GetActivityRequest) (*portalsv1.GetActivityResponse, error) {
+	f.mu.Lock()
+	fn := f.getActivityFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return &portalsv1.GetActivityResponse{PodUid: req.GetPodUid()}, nil
 }
 
 func (f *fakeCore) Push(ctx context.Context, push *portalsv1.ControllerPush, wait bool) (*portalsv1.PushAnswer, error) {
@@ -790,6 +801,66 @@ func TestController_Get(t *testing.T) {
 	} {
 		env.core.getFn = func(ctx context.Context, podUID string) (*portalsv1.GetResponse, error) { return nil, tc.err }
 		if _, err := env.client.Get(clientCtx(t, "allowed-token"), &portalsv1.GetRequest{PodUid: "pod-123"}); status.Code(err) != tc.want {
+			t.Errorf("%s: code = %v, want %v", tc.name, status.Code(err), tc.want)
+		}
+	}
+}
+
+func TestController_GetActivity(t *testing.T) {
+	env := newTestEnv(t)
+	defer env.stop()
+
+	if _, err := env.client.GetActivity(clientCtx(t, "unauthorized-token"), &portalsv1.GetActivityRequest{PodUid: "pod-123"}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("unlisted code = %v, want PermissionDenied", status.Code(err))
+	}
+	if _, err := env.client.GetActivity(t.Context(), &portalsv1.GetActivityRequest{PodUid: "pod-123"}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("no token code = %v, want Unauthenticated", status.Code(err))
+	}
+	if _, err := env.client.GetActivity(clientCtx(t, "allowed-token"), &portalsv1.GetActivityRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("empty pod_uid code = %v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := env.client.GetActivity(clientCtx(t, "allowed-token"), &portalsv1.GetActivityRequest{PodUid: "pod-123", Limit: -1}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("negative limit code = %v, want InvalidArgument", status.Code(err))
+	}
+
+	env.core.getActivityFn = func(ctx context.Context, req *portalsv1.GetActivityRequest) (*portalsv1.GetActivityResponse, error) {
+		if req.GetSinceSeq() != 5 || req.GetLimit() != 10 {
+			t.Errorf("forwarded since_seq=%d limit=%d, want 5, 10", req.GetSinceSeq(), req.GetLimit())
+		}
+		return &portalsv1.GetActivityResponse{
+			PodUid:       req.GetPodUid(),
+			Entries:      []*portalsv1.ActivityEntry{{Seq: 5, Protocol: "https", Action: "allow", Url: "https://example.com/a?b=1"}},
+			NextSeq:      6,
+			DroppedCount: 2,
+		}, nil
+	}
+	resp, err := env.client.GetActivity(clientCtx(t, "allowed-token"), &portalsv1.GetActivityRequest{PodUid: "pod-123", SinceSeq: 5, Limit: 10})
+	if err != nil {
+		t.Fatalf("GetActivity failed: %v", err)
+	}
+	if resp.GetNextSeq() != 6 || resp.GetDroppedCount() != 2 || len(resp.GetEntries()) != 1 || resp.GetEntries()[0].GetUrl() != "https://example.com/a?b=1" {
+		t.Fatalf("unexpected GetActivityResponse: %+v", resp)
+	}
+}
+
+func TestController_GetActivity_ErrorMapping(t *testing.T) {
+	env := newTestEnv(t)
+	defer env.stop()
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{"not scheduled", ErrPodNotScheduled, codes.NotFound},
+		{"node disconnected", ErrNodeDisconnected, codes.Unavailable},
+		{"timeout", ErrTimeout, codes.DeadlineExceeded},
+		{"node error", errors.New("node failure"), codes.Internal},
+	} {
+		env.core.getActivityFn = func(ctx context.Context, req *portalsv1.GetActivityRequest) (*portalsv1.GetActivityResponse, error) {
+			return nil, tc.err
+		}
+		if _, err := env.client.GetActivity(clientCtx(t, "allowed-token"), &portalsv1.GetActivityRequest{PodUid: "pod-123"}); status.Code(err) != tc.want {
 			t.Errorf("%s: code = %v, want %v", tc.name, status.Code(err), tc.want)
 		}
 	}
