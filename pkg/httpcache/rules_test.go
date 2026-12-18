@@ -30,15 +30,15 @@ import (
 
 func TestMatchRule(t *testing.T) {
 	mux := newRuleMux()
-	aptImmutable := cacheRule{immutable: true}
-	ghImmutable := cacheRule{immutable: true, ignorePrivate: true, requireOffHost: "github.com"}
-	standard := cacheRule{}
+	aptImmutable := Rule{Immutable: true}
+	ghImmutable := Rule{Immutable: true, ignorePrivate: true, RequireOffHost: "github.com"}
+	standard := Rule{}
 
 	cases := []struct {
 		host  string
 		path  string
 		query string
-		want  cacheRule
+		want  Rule
 	}{
 		// APT immutable /pool/... packages and /dists/.../by-hash/... indices.
 		{"deb.debian.org", "/debian/pool/main/c/curl/curl_8.5.0-2_amd64.deb", "", aptImmutable},
