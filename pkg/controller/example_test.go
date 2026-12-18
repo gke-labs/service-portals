@@ -200,6 +200,10 @@ func (f *fakeExampleCore) Get(ctx context.Context, podUID string) (*portalsv1.Ge
 	return &portalsv1.GetResponse{PodUid: podUID}, nil
 }
 
+func (f *fakeExampleCore) GetActivity(ctx context.Context, req *portalsv1.GetActivityRequest) (*portalsv1.GetActivityResponse, error) {
+	return &portalsv1.GetActivityResponse{PodUid: req.GetPodUid()}, nil
+}
+
 type fakeExampleTokenReviews struct {
 	expectedToken string
 	allowedSA     string

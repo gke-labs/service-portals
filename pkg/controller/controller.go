@@ -32,6 +32,7 @@ import (
 type Core interface {
 	Push(ctx context.Context, push *portalsv1.ControllerPush, wait bool) (*portalsv1.PushAnswer, error)
 	Get(ctx context.Context, podUID string) (*portalsv1.GetResponse, error)
+	GetActivity(ctx context.Context, req *portalsv1.GetActivityRequest) (*portalsv1.GetActivityResponse, error)
 }
 
 // Controller serves PodBindService to clients, authorizing callers and routing pushes to nodes.
@@ -155,20 +156,48 @@ func (c *Controller) Get(ctx context.Context, req *portalsv1.GetRequest) (*porta
 
 	resp, err := c.core.Get(ctx, req.GetPodUid())
 	if err != nil {
-		code, outcome, msg := codes.Internal, "error: "+err.Error(), "get failed: "+err.Error()
-		switch {
-		case errors.Is(err, ErrPodNotScheduled):
-			code, outcome, msg = codes.NotFound, "not scheduled", err.Error()
-		case errors.Is(err, ErrNodeDisconnected):
-			code, outcome, msg = codes.Unavailable, "node disconnected", err.Error()
-		case errors.Is(err, context.DeadlineExceeded):
-			code, outcome, msg = codes.DeadlineExceeded, "timed out", "timed out waiting for node get response"
-		}
-		c.logOutcome(caller, method, req.GetPodUid(), outcome)
-		return nil, status.Error(code, msg)
+		return nil, c.queryError(caller, method, req.GetPodUid(), err)
 	}
 	c.logOutcome(caller, method, req.GetPodUid(), "ok")
 	return resp, nil
+}
+
+// GetActivity queries the pod's node agent for recorded network activity.
+func (c *Controller) GetActivity(ctx context.Context, req *portalsv1.GetActivityRequest) (*portalsv1.GetActivityResponse, error) {
+	caller, err := c.auth.AuthorizeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	method := methodOr(ctx, "GetActivity")
+	if req == nil || req.GetPodUid() == "" {
+		c.logOutcome(caller, method, "", "invalid argument: missing pod_uid")
+		return nil, status.Error(codes.InvalidArgument, "pod_uid cannot be empty")
+	}
+	if req.GetLimit() < 0 {
+		c.logOutcome(caller, method, req.GetPodUid(), "invalid argument: negative limit")
+		return nil, status.Error(codes.InvalidArgument, "limit cannot be negative")
+	}
+
+	resp, err := c.core.GetActivity(ctx, req)
+	if err != nil {
+		return nil, c.queryError(caller, method, req.GetPodUid(), err)
+	}
+	c.logOutcome(caller, method, req.GetPodUid(), "ok")
+	return resp, nil
+}
+
+func (c *Controller) queryError(caller, method, podUID string, err error) error {
+	code, outcome, msg := codes.Internal, "error: "+err.Error(), method+" failed: "+err.Error()
+	switch {
+	case errors.Is(err, ErrPodNotScheduled):
+		code, outcome, msg = codes.NotFound, "not scheduled", err.Error()
+	case errors.Is(err, ErrNodeDisconnected):
+		code, outcome, msg = codes.Unavailable, "node disconnected", err.Error()
+	case errors.Is(err, context.DeadlineExceeded):
+		code, outcome, msg = codes.DeadlineExceeded, "timed out", "timed out waiting for node response"
+	}
+	c.logOutcome(caller, method, podUID, outcome)
+	return status.Error(code, msg)
 }
 
 func (c *Controller) push(ctx context.Context, caller, method, podUID string, push *portalsv1.ControllerPush, wait bool) (*portalsv1.PushAnswer, error) {

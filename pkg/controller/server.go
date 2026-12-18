@@ -67,15 +67,15 @@ type pendingPush struct {
 
 type pendingGet struct {
 	stream   *nodeStream
-	answerCh chan *portalsv1.GetAnswer
+	answerCh chan *portalsv1.NodeMessage
 }
 
 type nodeStream struct {
-	node   string
-	sendCh chan *pendingPush
-	getCh  chan *portalsv1.ControllerGet
-	done   chan struct{}
-	pods   map[string]bool
+	node    string
+	sendCh  chan *pendingPush
+	queryCh chan *portalsv1.ControllerMessage
+	done    chan struct{}
+	pods    map[string]bool
 }
 
 // Server serves NodeStreamService and routes pushes to pods' nodes.
@@ -126,7 +126,7 @@ func (s *Server) Stream(stream portalsv1.NodeStreamService_StreamServer) error {
 		defer cancel()
 	}
 
-	ns := &nodeStream{node: node, sendCh: make(chan *pendingPush, 64), getCh: make(chan *portalsv1.ControllerGet, 64), done: make(chan struct{}), pods: make(map[string]bool)}
+	ns := &nodeStream{node: node, sendCh: make(chan *pendingPush, 64), queryCh: make(chan *portalsv1.ControllerMessage, 64), done: make(chan struct{}), pods: make(map[string]bool)}
 	s.mu.Lock()
 	if old, ok := s.nodes[node]; ok {
 		s.resetStreamLocked(old)
@@ -168,8 +168,8 @@ func (s *Server) Stream(stream portalsv1.NodeStreamService_StreamServer) error {
 			return ctx.Err()
 		case err := <-errCh:
 			return err
-		case g := <-ns.getCh:
-			if err := stream.Send(&portalsv1.ControllerMessage{Payload: &portalsv1.ControllerMessage_Get{Get: g}}); err != nil {
+		case q := <-ns.queryCh:
+			if err := stream.Send(q); err != nil {
 				return err
 			}
 		case p := <-ns.sendCh:
@@ -262,15 +262,20 @@ func (s *Server) handleMessage(ctx context.Context, ns *nodeStream, msg *portals
 			scoped.Log(ctx).Info("controller: push outcome", "node", ns.node, "podUID", ans.GetPodUid(), "pushID", ans.GetPushId(), "status", ans.GetStatus().String())
 		}
 	case *portalsv1.NodeMessage_GetAnswer_:
-		ans := p.GetAnswer_
-		if pg := s.gets[ans.GetRequestId()]; pg != nil && pg.stream == ns && s.nodes[ns.node] == ns {
-			delete(s.gets, ans.GetRequestId())
-			pg.answerCh <- ans
-		}
+		s.deliverQueryAnswerLocked(ns, p.GetAnswer_.GetRequestId(), msg)
+	case *portalsv1.NodeMessage_GetActivityAnswer:
+		s.deliverQueryAnswerLocked(ns, p.GetActivityAnswer.GetRequestId(), msg)
 	}
 	s.mu.Unlock()
 	for _, uid := range uids {
 		s.deliverPod(uid)
+	}
+}
+
+func (s *Server) deliverQueryAnswerLocked(ns *nodeStream, reqID string, msg *portalsv1.NodeMessage) {
+	if pg := s.gets[reqID]; pg != nil && pg.stream == ns && s.nodes[ns.node] == ns {
+		delete(s.gets, reqID)
+		pg.answerCh <- msg
 	}
 }
 
@@ -283,15 +288,57 @@ func (s *Server) Get(ctx context.Context, podUID string) (*portalsv1.GetResponse
 	if node == "" {
 		return nil, ErrPodNotScheduled
 	}
-
 	reqID := fmt.Sprintf("get-%d", atomic.AddUint64(&s.nextID, 1))
+	msg, err := s.sendQuery(ctx, node, reqID, &portalsv1.ControllerMessage{
+		Payload: &portalsv1.ControllerMessage_Get{Get: &portalsv1.ControllerGet{RequestId: reqID, PodUid: podUID}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	ans := msg.GetGetAnswer_()
+	if ans == nil {
+		return nil, errors.New("unexpected query answer")
+	}
+	if ans.GetError() != "" {
+		return nil, errors.New(ans.GetError())
+	}
+	return ans.GetResponse(), nil
+}
+
+// GetActivity queries the pod's node agent for recorded network activity.
+func (s *Server) GetActivity(ctx context.Context, req *portalsv1.GetActivityRequest) (*portalsv1.GetActivityResponse, error) {
+	node, err := s.lookup.NodeForPod(ctx, req.GetPodUid())
+	if err != nil {
+		return nil, err
+	}
+	if node == "" {
+		return nil, ErrPodNotScheduled
+	}
+	reqID := fmt.Sprintf("act-%d", atomic.AddUint64(&s.nextID, 1))
+	msg, err := s.sendQuery(ctx, node, reqID, &portalsv1.ControllerMessage{
+		Payload: &portalsv1.ControllerMessage_GetActivity{GetActivity: &portalsv1.ControllerGetActivity{RequestId: reqID, Request: req}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	ans := msg.GetGetActivityAnswer()
+	if ans == nil {
+		return nil, errors.New("unexpected query answer")
+	}
+	if ans.GetError() != "" {
+		return nil, errors.New(ans.GetError())
+	}
+	return ans.GetResponse(), nil
+}
+
+func (s *Server) sendQuery(ctx context.Context, node, reqID string, query *portalsv1.ControllerMessage) (*portalsv1.NodeMessage, error) {
 	s.mu.Lock()
 	ns, ok := s.nodes[node]
 	if !ok {
 		s.mu.Unlock()
 		return nil, ErrNodeDisconnected
 	}
-	pg := &pendingGet{stream: ns, answerCh: make(chan *portalsv1.GetAnswer, 1)}
+	pg := &pendingGet{stream: ns, answerCh: make(chan *portalsv1.NodeMessage, 1)}
 	s.gets[reqID] = pg
 	s.mu.Unlock()
 	defer func() {
@@ -303,7 +350,7 @@ func (s *Server) Get(ctx context.Context, podUID string) (*portalsv1.GetResponse
 	timer := time.NewTimer(s.pushTimeout)
 	defer timer.Stop()
 	select {
-	case ns.getCh <- &portalsv1.ControllerGet{RequestId: reqID, PodUid: podUID}:
+	case ns.queryCh <- query:
 	case <-ns.done:
 		return nil, ErrNodeDisconnected
 	case <-ctx.Done():
@@ -316,10 +363,7 @@ func (s *Server) Get(ctx context.Context, podUID string) (*portalsv1.GetResponse
 		if !ok {
 			return nil, ErrNodeDisconnected
 		}
-		if ans.GetError() != "" {
-			return nil, errors.New(ans.GetError())
-		}
-		return ans.GetResponse(), nil
+		return ans, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-timer.C:

@@ -18,6 +18,7 @@ package portals.v1;
 
 option go_package = "github.com/gke-labs/service-portals/pkg/portals/v1;portalsv1";
 
+import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 import "pkg/portals/v1/egress.proto";
 
@@ -37,6 +38,9 @@ service PodBindService {
 
   // Get retrieves the current binding and status of a pod.
   rpc Get(GetRequest) returns (GetResponse);
+
+  // GetActivity retrieves recorded HTTP, HTTPS, and DNS activity for a pod.
+  rpc GetActivity(GetActivityRequest) returns (GetActivityResponse);
 }
 
 // NodeStreamService is served by the Service Portal Controller and dialed by node agents.
@@ -282,6 +286,39 @@ message GetResponse {
   map<string, SecretMetadata> secret_metadata = 13;
 }
 
+// GetActivityRequest queries recorded network activity for a pod.
+message GetActivityRequest {
+  string pod_uid = 1;
+  uint64 since_seq = 2;
+  int32 limit = 3;
+}
+
+// ActivityEntry is a recorded HTTP, HTTPS, or DNS event for a pod.
+message ActivityEntry {
+  uint64 seq = 1;
+  google.protobuf.Timestamp timestamp = 2;
+  string protocol = 3;
+  string action = 4;
+  string method = 5;
+  string url = 6;
+  int32 status_code = 7;
+  google.protobuf.Duration duration = 8;
+  int64 response_bytes = 9;
+  string backend_url = 10;
+  string reason = 11;
+  string dns_name = 12;
+  string dns_type = 13;
+  map<string, string> metadata = 14;
+}
+
+// GetActivityResponse returns recorded activity entries and pagination state.
+message GetActivityResponse {
+  string pod_uid = 1;
+  repeated ActivityEntry entries = 2;
+  uint64 next_seq = 3;
+  uint64 dropped_count = 4;
+}
+
 // NodeMessage is sent by a node agent to the controller over the node stream.
 message NodeMessage {
   // The specific payload sent from the node agent to the controller.
@@ -302,6 +339,9 @@ message NodeMessage {
 
     // Answer to a Get query received from the controller.
     GetAnswer get_answer = 4;
+
+    // Answer to a GetActivity query received from the controller.
+    GetActivityAnswer get_activity_answer = 5;
   }
 }
 
@@ -359,6 +399,13 @@ message GetAnswer {
   string error = 3;
 }
 
+// GetActivityAnswer correlates with a ControllerGetActivity query.
+message GetActivityAnswer {
+  string request_id = 1;
+  GetActivityResponse response = 2;
+  string error = 3;
+}
+
 // ControllerMessage is sent by the controller to a connected node agent over the node stream.
 message ControllerMessage {
   // The specific payload sent from the controller to the node agent.
@@ -370,6 +417,9 @@ message ControllerMessage {
 
     // A Get query delivered to the node.
     ControllerGet get = 2;
+
+    // A GetActivity query delivered to the node.
+    ControllerGetActivity get_activity = 3;
   }
 }
 
@@ -377,6 +427,12 @@ message ControllerMessage {
 message ControllerGet {
   string request_id = 1;
   string pod_uid = 2;
+}
+
+// ControllerGetActivity queries the node agent for recorded pod activity.
+message ControllerGetActivity {
+  string request_id = 1;
+  GetActivityRequest request = 2;
 }
 
 // ControllerPush delivers a policy, full set of secrets, or unbind operation for a pod to the node.
