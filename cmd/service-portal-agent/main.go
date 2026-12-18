@@ -35,6 +35,7 @@ func parseFlags(args []string, output io.Writer) (portals.Config, error) {
 	}
 	klog.InitFlags(fs)
 	rulesDir := fs.String("rules-dir", "", "Directory containing configuration rules")
+	activityDir := fs.String("activity-dir", "", "Directory for persisted per-pod activity logs")
 	serveDNSFlag := fs.Bool("serve-dns", false, "Serve bounded DNS for configured rule hosts")
 	dnsBindAddr := fs.String("dns-bind-addr", "", "Address to bind DNS server")
 	dnsPort := fs.String("dns-port", portals.ResolveDNSPort(""), "Port to bind DNS server")
@@ -61,6 +62,9 @@ func parseFlags(args []string, output io.Writer) (portals.Config, error) {
 	}
 	if *rulesDir != "" {
 		config.RulesDir = *rulesDir
+	}
+	if *activityDir != "" {
+		config.ActivityDir = *activityDir
 	}
 	return config, nil
 }

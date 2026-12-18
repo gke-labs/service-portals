@@ -27,12 +27,12 @@ import (
 
 func TestParseFlags(t *testing.T) {
 	var buf bytes.Buffer
-	cfg, err := parseFlags([]string{"-rules-dir", "/tmp/rules"}, &buf)
+	cfg, err := parseFlags([]string{"-rules-dir", "/tmp/rules", "-activity-dir", "/tmp/activity"}, &buf)
 	if err != nil {
 		t.Fatalf("parseFlags failed: %v", err)
 	}
-	if cfg.RulesDir != "/tmp/rules" {
-		t.Errorf("expected rules-dir to be /tmp/rules, got %q", cfg.RulesDir)
+	if cfg.RulesDir != "/tmp/rules" || cfg.ActivityDir != "/tmp/activity" {
+		t.Errorf("got RulesDir=%q ActivityDir=%q, want /tmp/rules and /tmp/activity", cfg.RulesDir, cfg.ActivityDir)
 	}
 }
 
