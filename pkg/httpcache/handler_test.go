@@ -122,6 +122,9 @@ func TestConfigValidationAndDefaults(t *testing.T) {
 	if cfg.DefaultTTL != 5*time.Minute {
 		t.Fatalf("DefaultTTL = %v, want 5m", cfg.DefaultTTL)
 	}
+	if cfg.MaxStaleIfError != time.Hour {
+		t.Fatalf("MaxStaleIfError = %v, want 1h", cfg.MaxStaleIfError)
+	}
 	if cfg.MaxObjectBytes != 0 {
 		t.Fatalf("MaxObjectBytes = %d, want 0", cfg.MaxObjectBytes)
 	}
@@ -151,6 +154,10 @@ func TestConfigValidationAndDefaults(t *testing.T) {
 		{"bad scheme", func(c *Config) { c.UpstreamScheme = "ftp" }},
 		{"empty scheme", func(c *Config) { c.UpstreamScheme = "" }},
 		{"negative TTL", func(c *Config) { c.DefaultTTL = -time.Second }},
+		{"negative MaxStaleIfError", func(c *Config) { c.MaxStaleIfError = -time.Second }},
+		{"negative PathMaxStaleIfError", func(c *Config) { c.PathMaxStaleIfError = map[string]time.Duration{"/index": -time.Second} }},
+		{"invalid PathMaxStaleIfError pattern", func(c *Config) { c.PathMaxStaleIfError = map[string]time.Duration{"GET /index": time.Minute} }},
+		{"bad PathMaxStaleIfError wildcard", func(c *Config) { c.PathMaxStaleIfError = map[string]time.Duration{"/bad/{unclosed": time.Minute} }},
 		{"negative MaxObjectBytes", func(c *Config) { c.MaxObjectBytes = -1 }},
 	}
 	for _, tc := range cases {
@@ -946,4 +953,125 @@ func TestStaleIfErrorOnRevalidation(t *testing.T) {
 	env.handler.flights.Timeout = 30 * time.Millisecond
 	blockUpstream.Store(true)
 	check("fetchCtx-timeout", "/no-validators", http.StatusBadGateway, "", "")
+}
+
+func newStaleBoundTestEnv(t *testing.T, customize func(*Config)) (*testEnv, *atomic.Int32, *atomic.Int32, *atomic.Bool, *atomic.Value) {
+	t.Helper()
+	var hits, status atomic.Int32
+	var dialFail atomic.Bool
+	var lastINM atomic.Value
+	status.Store(http.StatusOK)
+
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		lastINM.Store(r.Header.Get("If-None-Match"))
+		if code := int(status.Load()); code != http.StatusOK {
+			http.Error(w, fmt.Sprintf("err-%d", code), code)
+			return
+		}
+		etag := fmt.Sprintf(`"etag-%s"`, r.URL.Path)
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "max-age=10")
+		if r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "body:"+r.URL.Path)
+	}))
+	t.Cleanup(up.Close)
+
+	env := newTestEnv(t, map[string]string{"origin.example.com:443": up.Listener.Addr().String()}, func(cfg *Config, _ *diskcache.Config) {
+		cfg.MaxStaleIfError = 30 * time.Second
+		if customize != nil {
+			customize(cfg)
+		}
+	})
+	tr := env.handler.client.Transport.(*http.Transport)
+	origDial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dialFail.Load() {
+			return nil, fmt.Errorf("injected dial error")
+		}
+		return origDial(ctx, network, addr)
+	}
+	return env, &hits, &status, &dialFail, &lastINM
+}
+
+func TestStaleIfErrorBound(t *testing.T) {
+	env, hits, status, dialFail, lastINM := newStaleBoundTestEnv(t, nil)
+	check := func(label, path string, wantCode int, wantBody, wantCache string) {
+		t.Helper()
+		code, hdr, body := doProxyReq(t, env.proxy.URL, http.MethodGet, "origin.example.com", path, nil)
+		if code != wantCode || (wantBody != "" && body != wantBody) || hdr.Get(pullthrough.CacheHeader) != wantCache {
+			t.Fatalf("%s = (%d, %q, cache=%q), want (%d, %q, %q)", label, code, body, hdr.Get(pullthrough.CacheHeader), wantCode, wantBody, wantCache)
+		}
+	}
+
+	check("seed", "/index", http.StatusOK, "body:/index", pullthrough.CacheMiss)
+
+	// Within and at the 30s bound (T+11s and T+40s), 503 serves stale without extending ExpiresAt.
+	status.Store(http.StatusServiceUnavailable)
+	*env.now = env.now.Add(11 * time.Second)
+	check("within-bound", "/index", http.StatusOK, "body:/index", pullthrough.CacheStale)
+	*env.now = env.now.Add(29 * time.Second)
+	check("at-bound", "/index", http.StatusOK, "body:/index", pullthrough.CacheStale)
+
+	// Past the 30s bound (T+41s), 5xx, 429, and transport errors are not masked.
+	*env.now = env.now.Add(time.Second)
+	for _, errCode := range []int{http.StatusInternalServerError, http.StatusServiceUnavailable, http.StatusTooManyRequests} {
+		status.Store(int32(errCode))
+		check(fmt.Sprintf("past-bound-%d", errCode), "/index", errCode, "", pullthrough.CacheBypass)
+	}
+	dialFail.Store(true)
+	env.handler.client.Transport.(*http.Transport).CloseIdleConnections()
+	check("past-bound-transport", "/index", http.StatusBadGateway, "", "")
+	dialFail.Store(false)
+
+	// Past the staleness bound, healthy upstream still refreshes via conditional 304 Not Modified.
+	status.Store(http.StatusOK)
+	before := hits.Load()
+	check("past-bound-304", "/index", http.StatusOK, "body:/index", pullthrough.CacheMiss)
+	if got := lastINM.Load().(string); got != `"etag-/index"` {
+		t.Fatalf("If-None-Match = %q, want %q", got, `"etag-/index"`)
+	}
+	check("post-304-hit", "/index", http.StatusOK, "body:/index", "hit")
+	if hits.Load() != before+1 {
+		t.Fatalf("post-304 hits = %d, want 1", hits.Load()-before)
+	}
+}
+
+func TestStaleIfErrorPathOverrides(t *testing.T) {
+	env, _, status, _, _ := newStaleBoundTestEnv(t, func(cfg *Config) {
+		cfg.PathMaxStaleIfError = map[string]time.Duration{
+			"/security/":               0,
+			"ORIGIN.EXAMPLE.COM/slow/": 2 * time.Minute,
+		}
+	})
+	check := func(label, path string, wantCode int, wantBody, wantCache string) {
+		t.Helper()
+		code, hdr, body := doProxyReq(t, env.proxy.URL, http.MethodGet, "origin.example.com", path, nil)
+		if code != wantCode || (wantBody != "" && body != wantBody) || hdr.Get(pullthrough.CacheHeader) != wantCache {
+			t.Fatalf("%s = (%d, %q, cache=%q), want (%d, %q, %q)", label, code, body, hdr.Get(pullthrough.CacheHeader), wantCode, wantBody, wantCache)
+		}
+	}
+
+	// Seed plain, percent-encoded, and dot-segment paths under /security/, plus /slow/packages.
+	securityPaths := []string{"/security/advisory", "/%73ecurity/advisory", "/a/%2e%2e/security/advisory"}
+	for _, p := range append(securityPaths, "/slow/packages") {
+		check("seed "+p, p, http.StatusOK, "", pullthrough.CacheMiss)
+	}
+
+	// At T+11s (1s past expiry): /security/ has override 0 (including percent-encoded/traversal variants).
+	status.Store(http.StatusServiceUnavailable)
+	*env.now = env.now.Add(11 * time.Second)
+	for _, p := range securityPaths {
+		check("security-disabled "+p, p, http.StatusServiceUnavailable, "", pullthrough.CacheBypass)
+	}
+
+	// /slow/packages has a 2m override: serves stale at 1m past expiry (T+70s), rejects at 2m1s (T+131s).
+	*env.now = env.now.Add(59 * time.Second)
+	check("slow-within-override", "/slow/packages", http.StatusOK, "body:/slow/packages", pullthrough.CacheStale)
+	*env.now = env.now.Add(61 * time.Second)
+	check("slow-past-override", "/slow/packages", http.StatusServiceUnavailable, "", pullthrough.CacheBypass)
 }

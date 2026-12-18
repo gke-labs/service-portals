@@ -52,6 +52,7 @@ func parseFlags(name string, args []string, baseCfg Config, output io.Writer) (s
 	fs.StringVar(&opts.allowedHosts, "allowed-hosts", "", "Comma-separated allowed upstream hostnames (fail-closed if empty)")
 	fs.StringVar(&opts.plainHTTPHosts, "plain-http-hosts", "", "Comma-separated subset of allowed hosts served over plain http://")
 	fs.DurationVar(&opts.httpCfg.DefaultTTL, "default-ttl", opts.httpCfg.DefaultTTL, "Default cache TTL when upstream omits Cache-Control max-age")
+	fs.DurationVar(&opts.httpCfg.MaxStaleIfError, "max-stale-if-error", opts.httpCfg.MaxStaleIfError, "Maximum time past expiry to serve a stale entry on upstream 5xx/429 or transport errors (0 disables stale-if-error)")
 	fs.StringVar(&opts.httpCfg.UpstreamScheme, "upstream-scheme", opts.httpCfg.UpstreamScheme, "Upstream URL scheme (http or https)")
 	return opts, fs.Parse(args)
 }
