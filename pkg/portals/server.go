@@ -98,6 +98,7 @@ type Config struct {
 	SetupProxy        func(*proxy.HTTPProxy)
 	CacheTTL          time.Duration
 	RulesDir          string
+	ActivityDir       string
 	PodMap            *PodMap
 	BindingStore      *portalsv1.BindingStore
 	BindSocketPath    string
@@ -328,7 +329,15 @@ func Run(ctx context.Context, config Config) error {
 				return fmt.Errorf("failed to create binding store: %w", err)
 			}
 		}
-		activity = newActivityStore()
+		activityDir := config.ActivityDir
+		if activityDir == "" {
+			activityDir = os.Getenv("ACTIVITY_DIR")
+		}
+		var err error
+		activity, err = openActivityStore(activityDir)
+		if err != nil {
+			return fmt.Errorf("failed to create activity store: %w", err)
+		}
 		pm.SetBindingStore(store)
 		pm.setActivityStore(activity)
 

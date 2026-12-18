@@ -205,6 +205,8 @@ spec:
           value: "true"
         - name: STORE_DIR
           value: "/run/service-portal/store"
+        - name: ACTIVITY_DIR
+          value: "/var/lib/service-portal/activity"
         - name: CONTROLLER_ADDR
           value: "service-portal-controller.service-portal-system.svc:8443"
         - name: CONTROLLER_TOKEN_PATH
@@ -225,6 +227,8 @@ spec:
           readOnly: true
         - name: socket-volume
           mountPath: /run/service-portal
+        - name: activity-volume
+          mountPath: /var/lib/service-portal
         - name: upstream-ca-volume
           mountPath: /etc/service-portal/upstream-ca
           readOnly: true
@@ -290,6 +294,8 @@ spec:
         hostPath:
           path: /run/service-portal
           type: DirectoryOrCreate
+      - name: activity-volume
+        emptyDir: {}
       - name: upstream-ca-volume
         configMap:
           name: service-portal-upstream-ca

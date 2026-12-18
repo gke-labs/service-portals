@@ -25,6 +25,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -300,6 +302,138 @@ func TestEgressHandler_RecordsDNSActivity(t *testing.T) {
 	assertActivity(t, act, "pod-unbound", []activityEntry{{Protocol: "dns", Action: "drop", Reason: "pod has no policy", DNSName: "portal.test", DNSType: "A"}})
 	if len(act.pods) != 2 {
 		t.Fatalf("tracked pods = %d, want 2", len(act.pods))
+	}
+}
+
+func TestActivityStore_DiskPersistenceAndPerPodCap(t *testing.T) {
+	dir, now := filepath.Join(t.TempDir(), "activity"), time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	s, err := openActivityStore(dir)
+	checkErr(t, err)
+	s.now = func() time.Time { return now }
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0700 {
+		t.Fatalf("activity dir stat = (%v, %v), want 0700", fi, err)
+	}
+
+	sample := activityEntry{Protocol: "https", Action: "allow", Method: strings.Repeat("X", maxActivityLineBytes+16), URL: "https://api.test/v1?tok=secret&i=0", StatusCode: 200, Duration: 2 * time.Millisecond, ResponseBytes: 42, Metadata: map[string]string{"X-Service-Portal-Cache": "hit"}}
+	s.Record("pod/1", sample)
+	s.Record("pod/1.1", activityEntry{Protocol: "dns", Action: "allow", DNSName: "dot1.test", DNSType: "A"})
+	p := s.pods["pod/1"]
+	if len(p.entries) != 0 {
+		t.Fatalf("disk-backed store retained %d entries in RAM", len(p.entries))
+	}
+	if fi, err := os.Stat(s.podPath("pod/1", activityFileSuffix)); err != nil || fi.Mode().Perm() != 0600 {
+		t.Fatalf("pod file stat = (%v, %v), want 0600", fi, err)
+	}
+	s.perPodMaxBytes = p.curSize * 4 // ~2 entries per segment, 4 across active + rotated
+	for i := 1; i < 6; i++ {
+		e := sample
+		e.Method, e.URL = "GET", fmt.Sprintf("https://api.test/v1?tok=secret&i=%d", i)
+		s.Record("pod/1", e)
+		if i == 1 {
+			if got, _, _ := s.Query("pod/1", 0, 0); len(got) != 2 || len(got[0].Method) != maxActivityMethodLen || got[1].Seq != 2 {
+				t.Fatalf("oversized method cap/read = %+v", got)
+			}
+		}
+	}
+	if got := s.pods["pod/1"].curSize + s.pods["pod/1"].prevSize; got > s.perPodMaxBytes {
+		t.Fatalf("pod bytes = %d > perPodMaxBytes=%d", got, s.perPodMaxBytes)
+	}
+	// Simulate crash mid-write (partial trailing line without '\n') before reopening.
+	f, err := os.OpenFile(s.podPath("pod/1", activityFileSuffix), os.O_APPEND|os.O_WRONLY, 0600)
+	checkErr(t, err)
+	_, err = f.WriteString(`{"seq":999,"ts":"2026-01-01T12:00:00Z","url":"truncated`)
+	checkErr(t, err)
+	checkErr(t, f.Close())
+
+	s2, err := openActivityStore(dir)
+	checkErr(t, err)
+	s2.perPodMaxBytes, s2.now = s.perPodMaxBytes, func() time.Time { return now }
+	if dot1, _, _ := s2.Query("pod/1.1", 0, 0); len(dot1) != 1 || dot1[0].DNSName != "dot1.test" {
+		t.Fatalf("pod/1.1 collided with rotated pod/1: %+v", dot1)
+	}
+	p1, next, dropped := s2.Query("pod/1", 0, 2)
+	if len(p1) != 2 || dropped == 0 || p1[0].Seq != dropped+1 || next != p1[1].Seq+1 || p1[0].Metadata["X-Service-Portal-Cache"] != "hit" {
+		t.Fatalf("reopened page1 = (%+v, next=%d, dropped=%d)", p1, next, dropped)
+	}
+	s2.Record("pod/1", activityEntry{Protocol: "dns", Action: "allow", DNSName: "api.test", DNSType: "A"})
+	rest, next2, dropped2 := s2.Query("pod/1", next, 0)
+	if len(rest) == 0 || rest[len(rest)-1].Seq != 7 || rest[len(rest)-1].DNSName != "api.test" || next2 != 8 || dropped2 < dropped {
+		t.Fatalf("post-restart append/query = (%+v, next=%d, dropped=%d)", rest, next2, dropped2)
+	}
+	if empty, next3, _ := s2.Query("pod/1", next2, 10); len(empty) != 0 || next3 != 8 {
+		t.Fatalf("caught-up poll = (len=%d, next=%d), want (0, 8)", len(empty), next3)
+	}
+}
+
+func TestActivityStore_DiskPermissions(t *testing.T) {
+	badDir := filepath.Join(t.TempDir(), "bad")
+	checkErr(t, os.Mkdir(badDir, 0755))
+	checkErr(t, os.Chmod(badDir, 0755))
+	if _, err := openActivityStore(badDir); err == nil {
+		t.Fatal("expected error for 0755 activity dir")
+	}
+
+	dir := filepath.Join(t.TempDir(), "activity")
+	checkErr(t, os.Mkdir(dir, 0700))
+	linkDir := filepath.Join(t.TempDir(), "link")
+	checkErr(t, os.Symlink(dir, linkDir))
+	if _, err := openActivityStore(linkDir); err == nil {
+		t.Fatal("expected error for symlinked activity dir")
+	}
+
+	insecure := filepath.Join(dir, "insecure.jsonl")
+	checkErr(t, os.WriteFile(insecure, []byte(`{"seq":1,"ts":"2026-01-01T12:00:00Z","protocol":"dns"}`+"\n"), 0644))
+	checkErr(t, os.Chmod(insecure, 0644))
+	if _, err := openActivityStore(dir); err != nil {
+		t.Fatalf("openActivityStore: %v", err)
+	}
+	if _, err := os.Stat(insecure); !os.IsNotExist(err) {
+		t.Fatalf("expected insecure file removed, stat err = %v", err)
+	}
+}
+
+func TestActivityStore_DiskCapAndTTLPruning(t *testing.T) {
+	dir, now := filepath.Join(t.TempDir(), "activity"), time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	act, err := openActivityStore(dir)
+	checkErr(t, err)
+	act.now, act.retentionTTL = func() time.Time { return now }, 5*time.Minute
+
+	pm := NewPodMap()
+	pm.setActivityStore(act)
+	for _, uid := range []string{"exited", "active1", "active2"} {
+		pm.AddOrUpdatePod(&PodInfo{UID: uid})
+		act.Record(uid, activityEntry{Protocol: "http", Action: "allow", Method: "GET", URL: "http://example.com/" + uid})
+		now = now.Add(time.Second)
+	}
+	pm.RemovePod("exited")
+
+	// Total disk cap evicts exited pod first, then oldest active pod while preserving seq/dropped.
+	act.maxTotalBytes = act.pods["active2"].curSize * 3
+	act.Record("active2", activityEntry{Protocol: "http", Action: "allow", Method: "GET", URL: "http://example.com/active2/2"})
+	if _, err := os.Stat(act.podPath("exited", activityFileSuffix)); !os.IsNotExist(err) {
+		t.Fatalf("expected exited pod evicted under total cap, err=%v", err)
+	}
+	act.maxTotalBytes = act.pods["active2"].curSize
+	act.Record("active2", activityEntry{Protocol: "http", Action: "allow", Method: "GET", URL: "http://example.com/active2/3"})
+	if act.totalBytes > act.maxTotalBytes {
+		t.Fatalf("totalBytes=%d > maxTotalBytes=%d", act.totalBytes, act.maxTotalBytes)
+	}
+	if got, next, dropped := act.Query("active1", 0, 0); len(got) != 0 || next != 2 || dropped != 1 {
+		t.Fatalf("evicted active1 = (len=%d, next=%d, dropped=%d), want (0, 2, 1)", len(got), next, dropped)
+	}
+
+	// Late in-flight write for absent pod is discovered via PodMap.HasPod and pruned after TTL.
+	act.maxTotalBytes = defaultActivityMaxTotalBytes
+	act.Record("late", activityEntry{Protocol: "dns", Action: "allow", DNSName: "late.test", DNSType: "A"})
+	latePath := act.podPath("late", activityFileSuffix)
+	pm.gcOnce(t.Context(), act.retentionTTL, now)
+	if _, err := os.Stat(latePath); err != nil {
+		t.Fatalf("late pod file should remain within TTL: %v", err)
+	}
+	now = now.Add(act.retentionTTL + time.Second)
+	pm.gcOnce(t.Context(), act.retentionTTL, now)
+	if _, err := os.Stat(latePath); !os.IsNotExist(err) {
+		t.Fatalf("expected late pod file pruned after TTL, err=%v", err)
 	}
 }
 
