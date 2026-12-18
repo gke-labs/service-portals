@@ -33,9 +33,10 @@ const (
 	// responses to workloads).
 	CacheHeader = "X-Service-Portal-Cache"
 
-	// CacheBypass and CacheMiss report non-hit outcomes on portal responses.
+	// CacheBypass, CacheMiss, and CacheStale report non-fresh-hit outcomes on portal responses.
 	CacheBypass = "bypass"
 	CacheMiss   = "miss"
+	CacheStale  = "stale"
 
 	portalHeaderPrefix = "X-Service-Portal-"
 	cacheHit           = "hit"
