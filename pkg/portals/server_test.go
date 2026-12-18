@@ -217,8 +217,8 @@ func TestServePodBindService_GetActivity(t *testing.T) {
 	defer conn.Close()
 
 	client := portalsv1.NewPodBindServiceClient(conn)
-	activity.Record("pod-1", activityEntry{Protocol: "http", Action: "allow", Method: "GET", URL: "http://api.example.com/v1?k=1", StatusCode: 200})
-	activity.Record("pod-1", activityEntry{Protocol: "dns", Action: "allow", DNSName: "api.example.com", DNSType: "A"})
+	activity.Record("pod-1", &portalsv1.ActivityEntry{Protocol: "http", Action: "allow", Method: "GET", Url: "http://api.example.com/v1?k=1", StatusCode: 200})
+	activity.Record("pod-1", &portalsv1.ActivityEntry{Protocol: "dns", Action: "allow", DnsName: "api.example.com", DnsType: "A"})
 
 	actResp, err := client.GetActivity(t.Context(), &portalsv1.GetActivityRequest{PodUid: "pod-1", Limit: 1})
 	if err != nil || len(actResp.GetEntries()) != 1 || actResp.GetNextSeq() != 2 || actResp.GetEntries()[0].GetUrl() != "http://api.example.com/v1?k=1" {

@@ -34,6 +34,7 @@ import (
 	"github.com/gke-labs/service-portals/pkg/proxy"
 	"github.com/gke-labs/service-portals/pkg/scoped"
 	"golang.org/x/net/dns/dnsmessage"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 var _ CertificateProvider = (*EgressHandler)(nil)
@@ -387,8 +388,8 @@ func (h *EgressHandler) EvaluateQuery(ctx context.Context, host string, qtype dn
 
 func (h *EgressHandler) recordDNS(pod *PodInfo, host string, qtype dnsmessage.Type, action, reason string) {
 	if h.activity != nil && pod != nil && pod.UID != "" {
-		h.activity.Record(pod.UID, activityEntry{
-			Protocol: "dns", DNSName: strings.TrimSuffix(host, "."), DNSType: strings.TrimPrefix(qtype.String(), "Type"), Action: action, Reason: reason,
+		h.activity.Record(pod.UID, &portalsv1.ActivityEntry{
+			Protocol: "dns", DnsName: strings.TrimSuffix(host, "."), DnsType: strings.TrimPrefix(qtype.String(), "Type"), Action: action, Reason: reason,
 		})
 	}
 }
@@ -452,10 +453,13 @@ func (h *EgressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	rw := &activityResponseWriter{ResponseWriter: w}
 	var podUID string
-	entry := activityEntry{Protocol: string(proto), Method: r.Method, URL: requestURL(proto, r)}
+	entry := &portalsv1.ActivityEntry{Protocol: string(proto), Method: r.Method, Url: requestURL(proto, r)}
 	defer func() {
 		if h.activity != nil && podUID != "" {
-			entry.StatusCode, entry.Duration, entry.ResponseBytes = rw.status, time.Since(start), rw.bytes
+			entry.StatusCode, entry.ResponseBytes = int32(rw.status), rw.bytes
+			if d := time.Since(start); d != 0 {
+				entry.Duration = durationpb.New(d)
+			}
 			h.activity.Record(podUID, entry)
 		}
 	}()
@@ -464,7 +468,7 @@ func (h *EgressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if pod := h.lookupCaller(clientIP(clientAddr)); pod != nil {
 			podUID = pod.UID
 		}
-		denyHTTP(rw, &entry, "CONNECT not allowed", "CONNECT not allowed", http.StatusMethodNotAllowed)
+		denyHTTP(rw, entry, "CONNECT not allowed", "CONNECT not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
@@ -491,18 +495,18 @@ func (h *EgressHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		targetHost, port, err := requestTarget(r)
 		if err != nil {
 			log.Printf("Request: %s %q | Caller: %s | Action: denied (invalid destination: %v)", r.Method, r.Host, caller, err)
-			denyHTTP(rw, &entry, "invalid destination", "Access Denied: invalid destination host or port", http.StatusForbidden)
+			denyHTTP(rw, entry, "invalid destination", "Access Denied: invalid destination host or port", http.StatusForbidden)
 			return
 		}
 		log.Printf("Request: %s %s:%d (proto: %s) | Caller: %s | Action: denied (no matching rule)", r.Method, targetHost, port, proto, caller)
-		denyHTTP(rw, &entry, "no matching rule", "Access Denied: request not allowed by egress policy", http.StatusForbidden)
+		denyHTTP(rw, entry, "no matching rule", "Access Denied: request not allowed by egress policy", http.StatusForbidden)
 	case httpDecisionAllow:
 		podUID = pod.UID
-		h.proxyAllowed(rw, r, proto, pod, policy, &entry)
+		h.proxyAllowed(rw, r, proto, pod, policy, entry)
 	}
 }
 
-func (h *EgressHandler) proxyAllowed(rw *activityResponseWriter, r *http.Request, proto portalsv1.Protocol, pod *PodInfo, policy *portalsv1.EgressPolicy, entry *activityEntry) {
+func (h *EgressHandler) proxyAllowed(rw *activityResponseWriter, r *http.Request, proto portalsv1.Protocol, pod *PodInfo, policy *portalsv1.EgressPolicy, entry *portalsv1.ActivityEntry) {
 	caller := podCaller(pod)
 	targetHost, port, err := requestTarget(r)
 	if err != nil {
@@ -524,7 +528,7 @@ func (h *EgressHandler) proxyAllowed(rw *activityResponseWriter, r *http.Request
 	}
 	dialScheme, dialHost := string(proto), ""
 	if backendURL != nil {
-		entry.BackendURL, dialScheme, dialHost = backendURL.String(), backendURL.Scheme, backendURL.Host
+		entry.BackendUrl, dialScheme, dialHost = backendURL.String(), backendURL.Scheme, backendURL.Host
 	} else {
 		resolvedHost, err := h.resolveUpstreamHost(targetHost, pod)
 		if err != nil {
@@ -562,7 +566,7 @@ func (h *EgressHandler) proxyAllowed(rw *activityResponseWriter, r *http.Request
 	}
 }
 
-func denyHTTP(rw *activityResponseWriter, entry *activityEntry, reason, msg string, code int) {
+func denyHTTP(rw *activityResponseWriter, entry *portalsv1.ActivityEntry, reason, msg string, code int) {
 	entry.Action, entry.Reason = "deny", reason
 	http.Error(rw, msg, code)
 }

@@ -28,8 +28,6 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/durationpb"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type controllerClientConfig struct {
@@ -237,33 +235,7 @@ func getActivityResponse(activity *activityStore, req *portalsv1.GetActivityRequ
 		return resp, nil
 	}
 	entries, nextSeq, dropped := activity.Query(req.GetPodUid(), req.GetSinceSeq(), int(req.GetLimit()))
-	resp.NextSeq, resp.DroppedCount = nextSeq, dropped
-	if len(entries) > 0 {
-		resp.Entries = make([]*portalsv1.ActivityEntry, len(entries))
-		for i, e := range entries {
-			pe := &portalsv1.ActivityEntry{
-				Seq:           e.Seq,
-				Protocol:      e.Protocol,
-				Action:        e.Action,
-				Method:        e.Method,
-				Url:           e.URL,
-				StatusCode:    int32(e.StatusCode),
-				ResponseBytes: e.ResponseBytes,
-				BackendUrl:    e.BackendURL,
-				Reason:        e.Reason,
-				DnsName:       e.DNSName,
-				DnsType:       e.DNSType,
-				Metadata:      e.Metadata,
-			}
-			if !e.Timestamp.IsZero() {
-				pe.Timestamp = timestamppb.New(e.Timestamp)
-			}
-			if e.Duration != 0 {
-				pe.Duration = durationpb.New(e.Duration)
-			}
-			resp.Entries[i] = pe
-		}
-	}
+	resp.Entries, resp.NextSeq, resp.DroppedCount = entries, nextSeq, dropped
 	return resp, nil
 }
 
