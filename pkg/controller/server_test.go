@@ -31,6 +31,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 type fakeLookup struct {
@@ -1342,5 +1343,82 @@ func TestServer_GetActivity_Errors(t *testing.T) {
 	s.mu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("pending gets = %d, want 0", remaining)
+	}
+}
+
+func TestServer_GetActivity_PostDeletionAndTrustBoundary(t *testing.T) {
+	k8sClient := fake.NewClientset()
+	resolver, changes, advance := startTestResolver(t, k8sClient, 0)
+	s, client := startTestServer(t, resolver, time.Minute)
+
+	honestStream, cancelHonest := openStream(t, client, "node-honest", "")
+	defer cancelHonest()
+	rogueStream, cancelRogue := openStream(t, client, "node-rogue", "")
+	defer cancelRogue()
+	waitForNodeStream(t, s, "node-honest")
+	waitForNodeStream(t, s, "node-rogue")
+
+	createAndDeletePod(t, k8sClient, changes, "sandbox-1", "pod-1", "node-honest")
+
+	// Rogue node claims both the deleted pod and unknown pods via Declaration and Update.
+	for _, msg := range []*portalsv1.NodeMessage{
+		{Payload: &portalsv1.NodeMessage_Declaration{Declaration: &portalsv1.PodDeclaration{PodUids: []string{"pod-1", "pod-spoofed"}}}},
+		{Payload: &portalsv1.NodeMessage_Update{Update: &portalsv1.PodUpdate{AddedPodUids: []string{"pod-1", "pod-spoofed-2"}}}},
+	} {
+		if err := rogueStream.Send(msg); err != nil {
+			t.Fatalf("rogue send: %v", err)
+		}
+	}
+	processed := false
+	for range 50 {
+		s.mu.Lock()
+		processed = s.nodes["node-rogue"] != nil && s.nodes["node-rogue"].pods["pod-spoofed-2"]
+		s.mu.Unlock()
+		if processed {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !processed {
+		t.Fatal("timed out waiting for rogue node PodUpdate to be processed")
+	}
+
+	// Unverified node claims cannot populate the fallback cache or hijack verified placement.
+	for _, spoofed := range []string{"pod-spoofed", "pod-spoofed-2"} {
+		if _, err := s.GetActivity(t.Context(), &portalsv1.GetActivityRequest{PodUid: spoofed}); !errors.Is(err, ErrPodNotScheduled) {
+			t.Fatalf("GetActivity(%s) = %v, want ErrPodNotScheduled", spoofed, err)
+		}
+	}
+	errCh := replyActivity(honestStream, &portalsv1.GetActivityAnswer{Response: &portalsv1.GetActivityResponse{
+		PodUid: "pod-1", Entries: []*portalsv1.ActivityEntry{{Seq: 1, Url: "https://api.example.com/v1"}}, NextSeq: 2,
+	}})
+	resp, err := s.GetActivity(t.Context(), &portalsv1.GetActivityRequest{PodUid: "pod-1"})
+	if err != nil || resp.GetNextSeq() != 2 || len(resp.GetEntries()) != 1 {
+		t.Fatalf("post-deletion GetActivity got resp=%+v err=%v", resp, err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("honest stream reply: %v", err)
+	}
+
+	// Get and Push stay live-only; expired GetActivity returns ErrPodNotScheduled.
+	if _, err := s.Get(t.Context(), "pod-1"); !errors.Is(err, ErrPodNotScheduled) {
+		t.Fatalf("post-deletion Get = %v, want ErrPodNotScheduled", err)
+	}
+	if _, err := s.Push(t.Context(), &portalsv1.ControllerPush{
+		PushId: "push-deleted",
+		Action: &portalsv1.ControllerPush_Policy{Policy: &portalsv1.PodPolicy{PodUid: "pod-1", Identity: "user"}},
+	}, false); err != nil {
+		t.Fatalf("post-deletion Push = %v, want nil", err)
+	}
+	s.mu.Lock()
+	p := s.byID["push-deleted"]
+	sent := p == nil || p.sentStream != nil
+	s.mu.Unlock()
+	if sent {
+		t.Fatalf("post-deletion Push was sent to a node stream (pending=%v), want held unsent", p != nil)
+	}
+	advance(resolver.recentTTL)
+	if _, err := s.GetActivity(t.Context(), &portalsv1.GetActivityRequest{PodUid: "pod-1"}); !errors.Is(err, ErrPodNotScheduled) {
+		t.Fatalf("expired GetActivity = %v, want ErrPodNotScheduled", err)
 	}
 }

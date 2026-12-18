@@ -17,6 +17,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -48,7 +50,17 @@ func (r Resolution) String() string {
 	return string(r.State)
 }
 
-const uidIndex = "uid"
+const (
+	uidIndex = "uid"
+	// defaultRecentPodTTL matches the node agent's post-exit activity retention window.
+	defaultRecentPodTTL  = 5 * time.Minute
+	defaultMaxRecentPods = 4096
+)
+
+type recentPodNode struct {
+	node      string
+	deletedAt time.Time
+}
 
 // NodeResolver resolves a pod UID to its bound node using the Kubernetes API.
 // It fails closed: before initial cache sync or for unknown pods,
@@ -56,6 +68,12 @@ const uidIndex = "uid"
 type NodeResolver struct {
 	informer cache.SharedIndexInformer
 	onChange func(types.UID)
+
+	mu        sync.Mutex
+	recent    map[string]recentPodNode
+	recentTTL time.Duration
+	maxRecent int
+	now       func() time.Time
 }
 
 // NewNodeResolver creates a NodeResolver backed by a Pod informer.
@@ -69,8 +87,12 @@ func NewNodeResolver(client kubernetes.Interface, onChange func(types.UID)) (*No
 	}
 
 	r := &NodeResolver{
-		informer: informer,
-		onChange: onChange,
+		informer:  informer,
+		onChange:  onChange,
+		recent:    make(map[string]recentPodNode),
+		recentTTL: defaultRecentPodTTL,
+		maxRecent: defaultMaxRecentPods,
+		now:       time.Now,
 	}
 
 	if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -123,37 +145,103 @@ func (r *NodeResolver) NodeForPod(ctx context.Context, podUID string) (string, e
 	return "", nil
 }
 
-func (r *NodeResolver) onAdd(obj any) {
-	if r.onChange != nil {
-		if pod := extractPod(obj); pod != nil {
-			r.onChange(pod.UID)
+// recentNodeForPod returns the Kubernetes-verified node for a recently deleted pod,
+// or empty string if unsynced, unknown, or expired.
+func (r *NodeResolver) recentNodeForPod(podUID string) string {
+	if !r.HasSynced() {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.recent[podUID]
+	if !ok {
+		return ""
+	}
+	if r.recentTTL <= 0 || r.now().Sub(entry.deletedAt) >= r.recentTTL {
+		delete(r.recent, podUID)
+		return ""
+	}
+	return entry.node
+}
+
+func (r *NodeResolver) recordDeleted(uid, node string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if uid == "" || node == "" || r.maxRecent <= 0 || r.recentTTL <= 0 {
+		return
+	}
+	now := r.now()
+	r.recent[uid] = recentPodNode{node: node, deletedAt: now}
+	if len(r.recent) <= r.maxRecent {
+		return
+	}
+	for id, entry := range r.recent {
+		if now.Sub(entry.deletedAt) >= r.recentTTL {
+			delete(r.recent, id)
 		}
+	}
+	for len(r.recent) > r.maxRecent {
+		var oldestUID string
+		var oldestTime time.Time
+		for id, entry := range r.recent {
+			if oldestUID == "" || entry.deletedAt.Before(oldestTime) || (entry.deletedAt.Equal(oldestTime) && id < oldestUID) {
+				oldestUID, oldestTime = id, entry.deletedAt
+			}
+		}
+		delete(r.recent, oldestUID)
+	}
+}
+
+func (r *NodeResolver) onAdd(obj any) {
+	pod := extractPod(obj)
+	if pod == nil {
+		return
+	}
+	if pod.UID != "" {
+		r.mu.Lock()
+		delete(r.recent, string(pod.UID))
+		r.mu.Unlock()
+	}
+	if r.onChange != nil {
+		r.onChange(pod.UID)
 	}
 }
 
 func (r *NodeResolver) onUpdate(oldObj, newObj any) {
-	if r.onChange == nil {
-		return
-	}
 	oldPod, newPod := extractPod(oldObj), extractPod(newObj)
 	if newPod == nil {
 		return
 	}
 	if oldPod != nil && oldPod.UID != newPod.UID {
-		r.onChange(oldPod.UID)
-		r.onChange(newPod.UID)
+		if oldPod.Spec.NodeName != "" {
+			r.recordDeleted(string(oldPod.UID), oldPod.Spec.NodeName)
+		}
+		if newPod.UID != "" {
+			r.mu.Lock()
+			delete(r.recent, string(newPod.UID))
+			r.mu.Unlock()
+		}
+		if r.onChange != nil {
+			r.onChange(oldPod.UID)
+			r.onChange(newPod.UID)
+		}
 		return
 	}
-	if oldPod == nil || oldPod.Spec.NodeName != newPod.Spec.NodeName {
+	if r.onChange != nil && (oldPod == nil || oldPod.Spec.NodeName != newPod.Spec.NodeName) {
 		r.onChange(newPod.UID)
 	}
 }
 
 func (r *NodeResolver) onDelete(obj any) {
+	pod := extractPod(obj)
+	if pod == nil {
+		return
+	}
+	if pod.Spec.NodeName != "" {
+		r.recordDeleted(string(pod.UID), pod.Spec.NodeName)
+	}
 	if r.onChange != nil {
-		if pod := extractPod(obj); pod != nil {
-			r.onChange(pod.UID)
-		}
+		r.onChange(pod.UID)
 	}
 }
 

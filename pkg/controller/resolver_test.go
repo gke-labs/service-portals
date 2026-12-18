@@ -228,8 +228,93 @@ func TestNodeResolverConcurrencyRace(t *testing.T) {
 			_ = resolver.Resolve(pUID)
 			_ = client.CoreV1().Pods("default").Delete(ctx, pName, metav1.DeleteOptions{})
 			_ = resolver.Resolve(pUID)
+			_ = resolver.recentNodeForPod(string(pUID))
 		}(uid, name, i)
 	}
 
 	wg.Wait()
+}
+
+func startTestResolver(t *testing.T, client *fake.Clientset, maxRecent int) (*NodeResolver, chan types.UID, func(time.Duration)) {
+	t.Helper()
+	var mu sync.Mutex
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	changes := make(chan types.UID, 32)
+	r, err := NewNodeResolver(client, func(uid types.UID) { changes <- uid })
+	if err != nil {
+		t.Fatalf("NewNodeResolver: %v", err)
+	}
+	if maxRecent > 0 {
+		r.maxRecent = maxRecent
+	}
+	r.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	go func() { _ = r.Run(t.Context()) }()
+	if !cache.WaitForCacheSync(t.Context().Done(), r.HasSynced) {
+		t.Fatal("timed out waiting for cache sync")
+	}
+	return r, changes, func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+}
+
+func createAndDeletePod(t *testing.T, client *fake.Clientset, changes <-chan types.UID, name string, uid types.UID, node string) {
+	t.Helper()
+	if _, err := client.CoreV1().Pods("default").Create(t.Context(), newTestPod("default", name, uid, node), metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create %s: %v", name, err)
+	}
+	expectChange(t, changes, uid)
+	if err := client.CoreV1().Pods("default").Delete(t.Context(), name, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete %s: %v", name, err)
+	}
+	expectChange(t, changes, uid)
+}
+
+func TestNodeResolver_RecentDeletedPods(t *testing.T) {
+	client := fake.NewClientset()
+	r, changes, advance := startTestResolver(t, client, 2)
+
+	// Unscheduled deleted pod is not retained.
+	createAndDeletePod(t, client, changes, "pod-unsched", "uid-unsched", "")
+	if got := r.recentNodeForPod("uid-unsched"); got != "" {
+		t.Fatalf("unscheduled recent = %q, want empty", got)
+	}
+
+	// Scheduled deleted pods are retained while live NodeForPod returns empty.
+	createAndDeletePod(t, client, changes, "pod-1", "uid-1", "node-1")
+	advance(time.Second)
+	createAndDeletePod(t, client, changes, "pod-2", "uid-2", "node-2")
+	if live, err := r.NodeForPod(t.Context(), "uid-1"); err != nil || live != "" {
+		t.Fatalf("NodeForPod(uid-1) = %q, %v; want empty, nil", live, err)
+	}
+	if r.recentNodeForPod("uid-1") != "node-1" || r.recentNodeForPod("uid-2") != "node-2" {
+		t.Fatalf("recent = (%q, %q), want (node-1, node-2)", r.recentNodeForPod("uid-1"), r.recentNodeForPod("uid-2"))
+	}
+
+	// Exceeding maxRecent=2 evicts oldest (uid-1); TTL then expires uid-2 before uid-3.
+	advance(time.Second)
+	createAndDeletePod(t, client, changes, "pod-3", "uid-3", "node-3")
+	if r.recentNodeForPod("uid-1") != "" || r.recentNodeForPod("uid-2") != "node-2" || r.recentNodeForPod("uid-3") != "node-3" {
+		t.Fatalf("after cap: uid-1=%q uid-2=%q uid-3=%q", r.recentNodeForPod("uid-1"), r.recentNodeForPod("uid-2"), r.recentNodeForPod("uid-3"))
+	}
+	advance(r.recentTTL - time.Second)
+	if r.recentNodeForPod("uid-2") != "" || r.recentNodeForPod("uid-3") != "node-3" {
+		t.Fatalf("at uid-2 TTL: uid-2=%q uid-3=%q", r.recentNodeForPod("uid-2"), r.recentNodeForPod("uid-3"))
+	}
+	advance(time.Second)
+	if r.recentNodeForPod("uid-3") != "" {
+		t.Fatalf("after uid-3 TTL: uid-3=%q, want empty", r.recentNodeForPod("uid-3"))
+	}
+
+	// Watch-relist UID replacement in onUpdate retains oldPod and clears newPod even with nil onChange.
+	rNoCB, err := NewNodeResolver(fake.NewClientset(), nil)
+	if err != nil {
+		t.Fatalf("NewNodeResolver: %v", err)
+	}
+	go func() { _ = rNoCB.Run(t.Context()) }()
+	if !cache.WaitForCacheSync(t.Context().Done(), rNoCB.HasSynced) {
+		t.Fatal("timed out waiting for cache sync")
+	}
+	rNoCB.recordDeleted("uid-relist-new", "node-stale")
+	rNoCB.onUpdate(newTestPod("default", "same", "uid-relist-old", "node-old"), newTestPod("default", "same", "uid-relist-new", "node-new"))
+	if rNoCB.recentNodeForPod("uid-relist-old") != "node-old" || rNoCB.recentNodeForPod("uid-relist-new") != "" {
+		t.Fatalf("after relist onUpdate: old=%q new=%q, want (node-old, empty)", rNoCB.recentNodeForPod("uid-relist-old"), rNoCB.recentNodeForPod("uid-relist-new"))
+	}
 }

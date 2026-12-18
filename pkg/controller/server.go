@@ -312,6 +312,11 @@ func (s *Server) GetActivity(ctx context.Context, req *portalsv1.GetActivityRequ
 		return nil, err
 	}
 	if node == "" {
+		if r, ok := s.lookup.(*NodeResolver); ok {
+			node = r.recentNodeForPod(req.GetPodUid())
+		}
+	}
+	if node == "" {
 		return nil, ErrPodNotScheduled
 	}
 	reqID := fmt.Sprintf("act-%d", atomic.AddUint64(&s.nextID, 1))
