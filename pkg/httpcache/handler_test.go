@@ -843,3 +843,107 @@ func TestOversizedResponsesStreamWithoutCaching(t *testing.T) {
 		})
 	}
 }
+
+func TestStaleIfErrorOnRevalidation(t *testing.T) {
+	var hits, status atomic.Int32
+	var bodyVal, etagVal atomic.Value
+	var blockUpstream, dialFail atomic.Bool
+	unblock := make(chan struct{})
+	status.Store(http.StatusOK)
+	bodyVal.Store("body-v1")
+	etagVal.Store(`"v1"`)
+
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if blockUpstream.Load() {
+			select {
+			case <-unblock:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("X-Service-Portal-Extra", "spoofed")
+		w.Header().Set(pullthrough.CacheHeader, "spoofed")
+		if code := int(status.Load()); code != http.StatusOK {
+			http.Error(w, fmt.Sprintf("err-%d", code), code)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Cache-Control", "max-age=10")
+		if r.URL.Path == "/index" {
+			w.Header().Set("ETag", etagVal.Load().(string))
+		}
+		_, _ = io.WriteString(w, bodyVal.Load().(string))
+	}))
+	defer func() { close(unblock); up.Close() }()
+
+	env := newTestEnv(t, map[string]string{"origin.example.com:443": up.Listener.Addr().String()}, nil)
+	tr := env.handler.client.Transport.(*http.Transport)
+	origDial := tr.DialContext
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dialFail.Load() {
+			return nil, fmt.Errorf("injected dial error")
+		}
+		return origDial(ctx, network, addr)
+	}
+
+	check := func(label, path string, wantCode int, wantBody, wantCache string) http.Header {
+		t.Helper()
+		code, hdr, body := doProxyReq(t, env.proxy.URL, http.MethodGet, "origin.example.com", path, nil)
+		if code != wantCode || (wantBody != "" && body != wantBody) || hdr.Get(pullthrough.CacheHeader) != wantCache || hdr.Get("X-Service-Portal-Extra") != "" {
+			t.Fatalf("%s = (%d, %q, cache=%q, extra=%q), want (%d, %q, %q, \"\")",
+				label, code, body, hdr.Get(pullthrough.CacheHeader), hdr.Get("X-Service-Portal-Extra"), wantCode, wantBody, wantCache)
+		}
+		return hdr
+	}
+
+	// Seed /index with ETag validator, then expire it.
+	check("seed", "/index", http.StatusOK, "body-v1", pullthrough.CacheMiss)
+	*env.now = env.now.Add(15 * time.Second)
+
+	// Upstream 5xx and 429 serve stale without refreshing expiry or leaking internal headers.
+	for _, errCode := range []int{http.StatusInternalServerError, http.StatusServiceUnavailable, http.StatusTooManyRequests} {
+		before := hits.Load()
+		status.Store(int32(errCode))
+		hdr := check(fmt.Sprintf("stale-%d", errCode), "/index", http.StatusOK, "body-v1", pullthrough.CacheStale)
+		if hdr.Get("ETag") != `"v1"` || hits.Load() != before+1 {
+			t.Fatalf("stale-%d etag=%q hits=%d, want %q and 1", errCode, hdr.Get("ETag"), hits.Load()-before, `"v1"`)
+		}
+	}
+
+	// Upstream 404 and 403 must not serve stale.
+	for _, errCode := range []int{http.StatusNotFound, http.StatusForbidden} {
+		status.Store(int32(errCode))
+		check(fmt.Sprintf("passthrough-%d", errCode), "/index", errCode, "", pullthrough.CacheBypass)
+	}
+
+	// Once upstream recovers, revalidation updates the entry and subsequent requests hit cache.
+	status.Store(http.StatusOK)
+	etagVal.Store(`"v2"`)
+	bodyVal.Store("body-v2")
+	before := hits.Load()
+	check("recovery", "/index", http.StatusOK, "body-v2", pullthrough.CacheMiss)
+	check("post-recovery-hit", "/index", http.StatusOK, "body-v2", "hit")
+	if hits.Load() != before+1 {
+		t.Fatalf("recovery hits = %d, want 1", hits.Load()-before)
+	}
+
+	// Stale entry without validators serves stale on transport error, revalidates on recovery,
+	// and returns 502 if fetchCtx itself expires.
+	bodyVal.Store("nv-v1")
+	check("seed-nv", "/no-validators", http.StatusOK, "nv-v1", pullthrough.CacheMiss)
+	*env.now = env.now.Add(15 * time.Second)
+
+	dialFail.Store(true)
+	tr.CloseIdleConnections()
+	check("transport-err-stale", "/no-validators", http.StatusOK, "nv-v1", pullthrough.CacheStale)
+
+	dialFail.Store(false)
+	bodyVal.Store("nv-v2")
+	check("post-transport-recovery", "/no-validators", http.StatusOK, "nv-v2", pullthrough.CacheMiss)
+
+	*env.now = env.now.Add(15 * time.Second)
+	env.handler.flights.Timeout = 30 * time.Millisecond
+	blockUpstream.Store(true)
+	check("fetchCtx-timeout", "/no-validators", http.StatusBadGateway, "", "")
+}
