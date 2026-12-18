@@ -36,6 +36,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type fakeControllerServer struct {
@@ -789,14 +790,14 @@ func TestControllerClient_GetActivity(t *testing.T) {
 	}
 	activity := newActivityStore()
 	activity.perPodCap = 2
-	activity.Record("pod-1", activityEntry{Protocol: "http", Action: "allow", URL: "http://evicted.test/"})
-	activity.Record("pod-1", activityEntry{
-		Protocol: "https", Action: "allow", Method: "GET", URL: "https://cache.test/pkg?v=1",
-		BackendURL: "http://portal.svc", StatusCode: 200, Duration: 25 * time.Millisecond, ResponseBytes: 42,
+	activity.Record("pod-1", &portalsv1.ActivityEntry{Protocol: "http", Action: "allow", Url: "http://evicted.test/"})
+	activity.Record("pod-1", &portalsv1.ActivityEntry{
+		Protocol: "https", Action: "allow", Method: "GET", Url: "https://cache.test/pkg?v=1",
+		BackendUrl: "http://portal.svc", StatusCode: 200, Duration: durationpb.New(25 * time.Millisecond), ResponseBytes: 42,
 		Metadata: map[string]string{"X-Service-Portal-Cache": "hit"},
 	})
-	activity.Record("pod-1", activityEntry{
-		Protocol: "dns", Action: "nxdomain", Reason: "denied", DNSName: "blocked.test", DNSType: "A",
+	activity.Record("pod-1", &portalsv1.ActivityEntry{
+		Protocol: "dns", Action: "nxdomain", Reason: "denied", DnsName: "blocked.test", DnsType: "A",
 	})
 
 	fc := startFakeControllerStream(t, NewPodMap(), store, activity)

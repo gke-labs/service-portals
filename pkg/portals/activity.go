@@ -18,8 +18,9 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net/url"
@@ -30,6 +31,11 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	portalsv1 "github.com/gke-labs/service-portals/pkg/portals/v1"
+	"google.golang.org/protobuf/encoding/protodelim"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -44,30 +50,13 @@ const (
 	maxActivityMetadataEntries    = 16
 	maxActivityMetadataKeyLen     = 128
 	maxActivityMetadataValLen     = 512
-	activityFileSuffix            = ".jsonl"
-	activityPrevFileSuffix        = ".jsonl.1"
-	maxActivityLineBytes          = 128 * 1024
+	activityFileSuffix            = ".pb"
+	activityPrevFileSuffix        = ".pb.1"
+	maxActivityRecordBytes        = 128 * 1024
 )
 
-type activityEntry struct {
-	Seq           uint64            `json:"seq"`
-	Timestamp     time.Time         `json:"ts"`
-	Protocol      string            `json:"protocol,omitempty"`
-	Action        string            `json:"action,omitempty"`
-	Reason        string            `json:"reason,omitempty"`
-	Method        string            `json:"method,omitempty"`
-	URL           string            `json:"url,omitempty"`
-	BackendURL    string            `json:"backend_url,omitempty"`
-	StatusCode    int               `json:"status_code,omitempty"`
-	Duration      time.Duration     `json:"duration_ns,omitempty"`
-	ResponseBytes int64             `json:"response_bytes,omitempty"`
-	DNSName       string            `json:"dns_name,omitempty"`
-	DNSType       string            `json:"dns_type,omitempty"`
-	Metadata      map[string]string `json:"metadata,omitempty"`
-}
-
 type podActivity struct {
-	entries                    []activityEntry
+	entries                    []*portalsv1.ActivityEntry
 	head                       int
 	dropped, nextSeq, curFirst uint64
 	curSize, prevSize          int64
@@ -126,58 +115,70 @@ func removeQuiet(path string) {
 	}
 }
 
-func scanActivityFile(path string, fn func([]byte) bool) {
+type countReader struct {
+	*bufio.Reader
+	n int64
+}
+
+func (r *countReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.n += int64(n)
+	return n, err
+}
+
+func (r *countReader) ReadByte() (byte, error) {
+	b, err := r.Reader.ReadByte()
+	if err == nil {
+		r.n++
+	}
+	return b, err
+}
+
+func marshalActivityRecord(e *portalsv1.ActivityEntry) ([]byte, error) {
+	var buf bytes.Buffer
+	if _, err := protodelim.MarshalTo(&buf, e); err != nil {
+		return nil, err
+	}
+	if buf.Len() > maxActivityRecordBytes {
+		return nil, fmt.Errorf("record size %d exceeds %d", buf.Len(), maxActivityRecordBytes)
+	}
+	return buf.Bytes(), nil
+}
+
+func scanActivityFile(path string, fn func(*portalsv1.ActivityEntry) bool) (int64, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			log.Printf("activity: open %s: %v", path, err)
 		}
-		return
+		return 0, false
 	}
 	defer func() {
 		if err := f.Close(); err != nil {
 			log.Printf("activity: close %s: %v", path, err)
 		}
 	}()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 4096), maxActivityLineBytes)
-	for sc.Scan() {
-		if !fn(sc.Bytes()) {
-			return
+	cr := &countReader{Reader: bufio.NewReader(f)}
+	opts := protodelim.UnmarshalOptions{MaxSize: maxActivityRecordBytes}
+	var validBytes int64
+	for {
+		var pe portalsv1.ActivityEntry
+		if err := opts.UnmarshalFrom(cr, &pe); err != nil {
+			if errors.Is(err, io.EOF) && cr.n == validBytes {
+				return validBytes, false
+			}
+			log.Printf("activity: scan %s at offset %d: %v", path, validBytes, err)
+			return validBytes, true
+		}
+		if pe.GetSeq() == 0 {
+			log.Printf("activity: scan %s at offset %d: missing seq", path, validBytes)
+			return validBytes, true
+		}
+		validBytes = cr.n
+		if !fn(&pe) {
+			return validBytes, false
 		}
 	}
-	if err := sc.Err(); err != nil {
-		log.Printf("activity: scan %s: %v", path, err)
-	}
-}
-
-func trimPartialLine(path string, size int64) int64 {
-	if size <= 0 {
-		return 0
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return size
-	}
-	var tail [1]byte
-	_, rErr := f.ReadAt(tail[:], size-1)
-	if cErr := f.Close(); cErr != nil {
-		log.Printf("activity: close %s: %v", path, cErr)
-	}
-	if rErr != nil || tail[0] == '\n' {
-		return size
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		log.Printf("activity: read %s: %v", path, err)
-		return size
-	}
-	newSize := int64(bytes.LastIndexByte(data, '\n') + 1)
-	if err := os.Truncate(path, newSize); err != nil {
-		log.Printf("activity: truncate %s: %v", path, err)
-		return size
-	}
-	return newSize
 }
 
 func (s *activityStore) loadFromDisk() error {
@@ -211,22 +212,22 @@ func (s *activityStore) loadSegment(d os.DirEntry) {
 		return
 	}
 	size := fi.Size()
-	if !isPrev {
-		size = trimPartialLine(path, size)
-	}
 	var first, last uint64
-	scanActivityFile(path, func(line []byte) bool {
-		var hdr struct {
-			Seq uint64 `json:"seq"`
-		}
-		if json.Unmarshal(line, &hdr) == nil && hdr.Seq > 0 {
-			first, last = cmp.Or(first, hdr.Seq), hdr.Seq
-		}
+	validBytes, truncated := scanActivityFile(path, func(pe *portalsv1.ActivityEntry) bool {
+		seq := pe.GetSeq()
+		first, last = cmp.Or(first, seq), seq
 		return true
 	})
 	if last == 0 {
 		removeQuiet(path)
 		return
+	}
+	if !isPrev && truncated {
+		if err := os.Truncate(path, validBytes); err != nil {
+			log.Printf("activity: truncate %s: %v", path, err)
+		} else {
+			size = validBytes
+		}
 	}
 	p := s.pods[uid]
 	if p == nil {
@@ -247,21 +248,22 @@ func (s *activityStore) loadSegment(d os.DirEntry) {
 	s.totalBytes += size
 }
 
-func (s *activityStore) Record(podUID string, e activityEntry) {
-	if podUID == "" {
+func (s *activityStore) Record(podUID string, e *portalsv1.ActivityEntry) {
+	if podUID == "" || e == nil {
 		return
 	}
+	e = proto.CloneOf(e)
 	e.Method = capString(e.Method, maxActivityMethodLen)
-	e.URL = capString(e.URL, maxActivityURLLen)
-	e.BackendURL = capString(e.BackendURL, maxActivityURLLen)
-	e.DNSName = capString(e.DNSName, maxActivityFieldLen)
+	e.Url = capString(e.Url, maxActivityURLLen)
+	e.BackendUrl = capString(e.BackendUrl, maxActivityURLLen)
+	e.DnsName = capString(e.DnsName, maxActivityFieldLen)
 	e.Reason = capString(e.Reason, maxActivityFieldLen)
 	e.Metadata = boundMetadata(e.Metadata)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	if e.Timestamp.IsZero() {
-		e.Timestamp = now
+	if e.Timestamp == nil {
+		e.Timestamp = timestamppb.New(now)
 	}
 	p := s.pods[podUID]
 	if p == nil {
@@ -282,22 +284,21 @@ func (s *activityStore) Record(podUID string, e activityEntry) {
 	p.dropped++
 }
 
-func (s *activityStore) recordDiskLocked(podUID string, p *podActivity, e activityEntry) {
+func (s *activityStore) recordDiskLocked(podUID string, p *podActivity, e *portalsv1.ActivityEntry) {
 	e.Seq = max(uint64(1), p.nextSeq)
-	line, err := json.Marshal(e)
+	rec, err := marshalActivityRecord(e)
 	if err != nil {
 		log.Printf("activity: marshal %s: %v", podUID, err)
 		return
 	}
-	line = append(line, '\n')
-	lineLen := int64(len(line))
+	recLen := int64(len(rec))
 
 	podCap := s.perPodMaxBytes
 	if s.maxTotalBytes > 0 {
 		podCap = min(podCap, s.maxTotalBytes)
 	}
 	activePath := s.podPath(podUID, activityFileSuffix)
-	if p.curSize > 0 && (p.curSize+lineLen > max(int64(1), podCap/2) || p.prevSize+p.curSize+lineLen > podCap) {
+	if p.curSize > 0 && (p.curSize+recLen > max(int64(1), podCap/2) || p.prevSize+p.curSize+recLen > podCap) {
 		if err := os.Rename(activePath, s.podPath(podUID, activityPrevFileSuffix)); err != nil {
 			log.Printf("activity: rotate %s: %v", podUID, err)
 			return
@@ -310,7 +311,7 @@ func (s *activityStore) recordDiskLocked(podUID string, p *podActivity, e activi
 		}
 		p.prevSize, p.curSize, p.curFirst = p.curSize, 0, 0
 	}
-	if p.curSize == 0 && p.prevSize > 0 && p.prevSize+lineLen > podCap {
+	if p.curSize == 0 && p.prevSize > 0 && p.prevSize+recLen > podCap {
 		removeQuiet(s.podPath(podUID, activityPrevFileSuffix))
 		s.totalBytes, p.prevSize = s.totalBytes-p.prevSize, 0
 		if p.nextSeq > 0 {
@@ -323,7 +324,7 @@ func (s *activityStore) recordDiskLocked(podUID string, p *podActivity, e activi
 		log.Printf("activity: open %s: %v", activePath, err)
 		return
 	}
-	_, wErr := f.Write(line)
+	_, wErr := f.Write(rec)
 	if wErr != nil {
 		if tErr := f.Truncate(p.curSize); tErr != nil {
 			log.Printf("activity: truncate %s: %v", activePath, tErr)
@@ -334,14 +335,14 @@ func (s *activityStore) recordDiskLocked(podUID string, p *podActivity, e activi
 		return
 	}
 	p.curFirst = cmp.Or(p.curFirst, e.Seq)
-	p.curSize += lineLen
+	p.curSize += recLen
 	p.nextSeq = e.Seq + 1
-	s.totalBytes += lineLen
+	s.totalBytes += recLen
 	s.enforceTotalCapLocked(podUID)
 }
 
 // Query returns entries with Seq >= sinceSeq (up to limit if > 0), nextSeq, and dropped count.
-func (s *activityStore) Query(podUID string, sinceSeq uint64, limit int) ([]activityEntry, uint64, uint64) {
+func (s *activityStore) Query(podUID string, sinceSeq uint64, limit int) ([]*portalsv1.ActivityEntry, uint64, uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	p := s.pods[podUID]
@@ -361,27 +362,25 @@ func (s *activityStore) Query(podUID string, sinceSeq uint64, limit int) ([]acti
 	if limit > 0 {
 		count = min(count, limit)
 	}
-	out := make([]activityEntry, count)
+	out := make([]*portalsv1.ActivityEntry, count)
 	for i := range count {
-		out[i] = p.entries[(p.head+start+i)%n]
-		out[i].Metadata = maps.Clone(out[i].Metadata)
+		out[i] = proto.CloneOf(p.entries[(p.head+start+i)%n])
 	}
-	return out, out[count-1].Seq + 1, p.dropped
+	return out, out[count-1].GetSeq() + 1, p.dropped
 }
 
-func (s *activityStore) queryDiskLocked(podUID string, p *podActivity, sinceSeq uint64, limit int) ([]activityEntry, uint64, uint64) {
+func (s *activityStore) queryDiskLocked(podUID string, p *podActivity, sinceSeq uint64, limit int) ([]*portalsv1.ActivityEntry, uint64, uint64) {
 	if p.nextSeq == 0 {
 		return nil, 0, 0
 	}
 	if sinceSeq >= p.nextSeq {
 		return nil, p.nextSeq, p.dropped
 	}
-	var out []activityEntry
+	var out []*portalsv1.ActivityEntry
 	collect := func(path string) {
-		scanActivityFile(path, func(line []byte) bool {
-			var e activityEntry
-			if json.Unmarshal(line, &e) == nil && e.Seq >= sinceSeq {
-				out = append(out, e)
+		scanActivityFile(path, func(pe *portalsv1.ActivityEntry) bool {
+			if pe.GetSeq() >= sinceSeq {
+				out = append(out, pe)
 			}
 			return limit <= 0 || len(out) < limit
 		})
@@ -395,7 +394,7 @@ func (s *activityStore) queryDiskLocked(podUID string, p *podActivity, sinceSeq 
 	if len(out) == 0 {
 		return nil, p.nextSeq, p.dropped
 	}
-	return out, out[len(out)-1].Seq + 1, p.dropped
+	return out, out[len(out)-1].GetSeq() + 1, p.dropped
 }
 
 func (s *activityStore) markExited(podUIDs ...string) {
