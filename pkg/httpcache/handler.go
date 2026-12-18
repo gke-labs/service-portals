@@ -33,8 +33,9 @@ import (
 )
 
 const (
-	defaultTTL    = 5 * time.Minute
-	maxTTLSeconds = 100 * 365 * 24 * 3600
+	defaultTTL             = 5 * time.Minute
+	defaultMaxStaleIfError = time.Hour
+	maxTTLSeconds          = 100 * 365 * 24 * 3600
 )
 
 // Config configures the pull-through HTTP cache handler.
@@ -51,11 +52,19 @@ type Config struct {
 	Store            pullthrough.Store
 	MatchRule        func(host, escapedPath, rawQuery string) Rule
 	DefaultUserAgent string
+
+	// MaxStaleIfError bounds how long past ExpiresAt an expired entry may still
+	// be served on upstream 5xx/429 or transport errors. Zero disables stale-if-error.
+	MaxStaleIfError time.Duration
+	// PathMaxStaleIfError overrides MaxStaleIfError for requests matching a
+	// net/http ServeMux host/path pattern (e.g. "/dists/" or "security.debian.org/").
+	PathMaxStaleIfError map[string]time.Duration
 }
 
 // InitDefaults sets default configuration values.
 func (c *Config) InitDefaults() {
 	c.DefaultTTL = defaultTTL
+	c.MaxStaleIfError = defaultMaxStaleIfError
 	c.MaxObjectBytes = 0
 	c.Client.InitDefaults()
 	c.UpstreamScheme = "https"
@@ -102,12 +111,13 @@ func (o fetchOutcome) cacheStatus() string {
 
 // Handler is a pull-through HTTP cache backed by pullthrough.Store.
 type Handler struct {
-	cfg     Config
-	client  *http.Client
-	handler http.Handler
-	ruleMux *http.ServeMux
-	now     func() time.Time
-	flights pullthrough.Singleflight[fetchOutcome]
+	cfg      Config
+	client   *http.Client
+	handler  http.Handler
+	ruleMux  *http.ServeMux
+	staleMux *http.ServeMux
+	now      func() time.Time
+	flights  pullthrough.Singleflight[fetchOutcome]
 }
 
 // NewHandler creates a new pull-through HTTP cache handler.
@@ -123,9 +133,14 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if cfg.UpstreamScheme != "http" && cfg.UpstreamScheme != "https" {
 		return nil, fmt.Errorf("invalid upstream scheme %q", cfg.UpstreamScheme)
 	}
-	if cfg.DefaultTTL < 0 || cfg.MaxObjectBytes < 0 {
-		return nil, fmt.Errorf("default TTL (%v) and max object bytes (%d) must be non-negative", cfg.DefaultTTL, cfg.MaxObjectBytes)
+	if cfg.DefaultTTL < 0 || cfg.MaxStaleIfError < 0 || cfg.MaxObjectBytes < 0 {
+		return nil, fmt.Errorf("default TTL (%v), max stale-if-error (%v), and max object bytes (%d) must be non-negative", cfg.DefaultTTL, cfg.MaxStaleIfError, cfg.MaxObjectBytes)
 	}
+	staleMux, err := newStaleMux(cfg.PathMaxStaleIfError)
+	if err != nil {
+		return nil, err
+	}
+	cfg.PathMaxStaleIfError = nil
 
 	client := pullthrough.NewClient(cfg.Client)
 	if cfg.Transport != nil {
@@ -137,10 +152,11 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}
 
 	h := &Handler{
-		cfg:     cfg,
-		client:  client,
-		ruleMux: ruleMux,
-		now:     time.Now,
+		cfg:      cfg,
+		client:   client,
+		ruleMux:  ruleMux,
+		staleMux: staleMux,
+		now:      time.Now,
 	}
 	h.handler = cfg.AllowedHosts.ReadOnlyMiddleware(http.HandlerFunc(h.serveAllowed))
 	return h, nil
@@ -215,6 +231,7 @@ func (h *Handler) serveAllowed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	applyStaleRule(h.staleMux, host, r.URL.Path, &rule)
 	hdr := h.fillHeaders(r)
 	var handoff atomic.Pointer[directStream]
 	outcome, err := h.flights.Do(r.Context(), cacheKey, func(fetchCtx context.Context) (fetchOutcome, error) {
@@ -280,10 +297,11 @@ func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key string
 
 // fetchAndCache fetches target from upstream (revalidating stale entries under
 // key when validators exist) and persists cacheable responses, falls back to an
-// existing stale entry on transient upstream errors (5xx/429/transport), or
-// hands off an unread uncacheable/oversized response to the flight leader.
+// existing stale entry within the staleness bound on transient upstream errors
+// (5xx/429/transport), or hands off an unread uncacheable/oversized response to
+// the flight leader.
 func (h *Handler) fetchAndCache(ctx context.Context, key, target string, reqHeaders http.Header, rule Rule, handoff *atomic.Pointer[directStream]) (fetchOutcome, error) {
-	staleEntry, staleMeta, fresh, hasStale := h.openStaleForRevalidation(ctx, key)
+	staleEntry, staleMeta, fresh, canServeStale := h.openStaleForRevalidation(ctx, key, h.maxStaleIfError(rule))
 	if fresh {
 		return outcomeHit, nil
 	}
@@ -313,7 +331,7 @@ func (h *Handler) fetchAndCache(ctx context.Context, key, target string, reqHead
 		return outcomeBypass, err
 	}
 	if resp, err = h.client.Do(req); err != nil {
-		if hasStale && ctx.Err() == nil {
+		if canServeStale && ctx.Err() == nil {
 			klog.FromContext(ctx).Error(err, "upstream revalidation failed, serving stale entry")
 			return outcomeStale, nil
 		}
@@ -322,7 +340,7 @@ func (h *Handler) fetchAndCache(ctx context.Context, key, target string, reqHead
 	if resp.StatusCode == http.StatusNotModified && staleEntry != nil {
 		return h.refreshNotModified(ctx, key, staleEntry, staleMeta, resp, rule)
 	}
-	if hasStale && ctx.Err() == nil && canServeStaleStatus(resp.StatusCode) {
+	if canServeStale && ctx.Err() == nil && canServeStaleStatus(resp.StatusCode) {
 		klog.FromContext(ctx).V(1).Info("upstream revalidation returned error status, serving stale entry", "status", resp.StatusCode)
 		return outcomeStale, nil
 	}
@@ -333,7 +351,7 @@ func (h *Handler) fetchAndCache(ctx context.Context, key, target string, reqHead
 
 	cached, canHandoff, err := h.writeResponse(ctx, key, resp, rule)
 	if err != nil {
-		if hasStale && ctx.Err() == nil {
+		if canServeStale && ctx.Err() == nil {
 			klog.FromContext(ctx).Error(err, "upstream cache fill failed, serving stale entry")
 			return outcomeStale, nil
 		}
@@ -359,6 +377,13 @@ func (h *Handler) fetchAndCache(ctx context.Context, key, target string, reqHead
 	return outcomeBypass, nil
 }
 
+func (h *Handler) maxStaleIfError(rule Rule) time.Duration {
+	if rule.hasMaxStale {
+		return rule.maxStaleIfError
+	}
+	return h.cfg.MaxStaleIfError
+}
+
 func canServeStaleStatus(code int) bool {
 	return code == http.StatusTooManyRequests || (code >= http.StatusInternalServerError && code <= 599)
 }
@@ -366,8 +391,9 @@ func canServeStaleStatus(code int) bool {
 // openStaleForRevalidation checks Store inside the singleflight for an entry
 // that became fresh concurrently or is stale. When stale, it keeps the body
 // open only if validators (ETag/Last-Modified) exist for 304 revalidation, and
-// reports hasStale so transient upstream errors can serve the stale entry.
-func (h *Handler) openStaleForRevalidation(ctx context.Context, key string) (*pullthrough.Entry, entryMeta, bool, bool) {
+// reports canServeStale when the entry is within maxStale past ExpiresAt so
+// transient upstream errors may serve it without extending ExpiresAt.
+func (h *Handler) openStaleForRevalidation(ctx context.Context, key string, maxStale time.Duration) (*pullthrough.Entry, entryMeta, bool, bool) {
 	var meta entryMeta
 	entry, err := h.cfg.Store.Open(ctx, key, &meta)
 	if err != nil {
@@ -377,15 +403,17 @@ func (h *Handler) openStaleForRevalidation(ctx context.Context, key string) (*pu
 		return nil, entryMeta{}, false, false
 	}
 
-	if meta.Immutable || h.now().Before(meta.ExpiresAt) {
+	now := h.now()
+	if meta.Immutable || now.Before(meta.ExpiresAt) {
 		closeLogged(ctx, entry.Body)
 		return nil, entryMeta{}, true, false
 	}
+	canServeStale := maxStale > 0 && !meta.ExpiresAt.IsZero() && now.Sub(meta.ExpiresAt) <= maxStale
 	if meta.Headers.Get("ETag") == "" && meta.Headers.Get("Last-Modified") == "" {
 		closeLogged(ctx, entry.Body)
-		return nil, entryMeta{}, false, true
+		return nil, entryMeta{}, false, canServeStale
 	}
-	return entry, meta, false, true
+	return entry, meta, false, canServeStale
 }
 
 // newFillRequest builds the upstream GET for a cache fill, attaching conditional

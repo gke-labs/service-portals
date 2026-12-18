@@ -15,10 +15,13 @@
 package httpcache
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gke-labs/service-portals/pkg/pullthrough"
 )
@@ -53,6 +56,9 @@ type Rule struct {
 	CacheKey string
 	// Deny rejects the request with 403 Forbidden before cache lookup or proxy.
 	Deny bool
+	// hasMaxStale reports whether maxStaleIfError overrides Config.MaxStaleIfError.
+	hasMaxStale     bool
+	maxStaleIfError time.Duration
 }
 
 // cacheable reports whether resp may be stored in the shared cache under r.
@@ -99,6 +105,59 @@ func (r Rule) cacheable(resp *http.Response) bool {
 type ruleMatcher func(escapedPath string) Rule
 
 func (ruleMatcher) ServeHTTP(http.ResponseWriter, *http.Request) {}
+
+type staleMatcher time.Duration
+
+func (staleMatcher) ServeHTTP(http.ResponseWriter, *http.Request) {}
+
+// newStaleMux compiles caller-configured per-path stale-if-error bounds into a
+// ServeMux separate from newRuleMux so overrides cannot shadow built-in rules.
+func newStaleMux(pathMaxStale map[string]time.Duration) (*http.ServeMux, error) {
+	if len(pathMaxStale) == 0 {
+		return nil, nil
+	}
+	mux := http.NewServeMux()
+	for pattern, d := range pathMaxStale {
+		if d < 0 {
+			return nil, fmt.Errorf("max stale-if-error for pattern %q (%v) must be non-negative", pattern, d)
+		}
+		if err := registerStaleRule(mux, pattern, d); err != nil {
+			return nil, err
+		}
+	}
+	return mux, nil
+}
+
+func registerStaleRule(mux *http.ServeMux, pattern string, d time.Duration) (err error) {
+	if pattern == "" || strings.ContainsAny(pattern, " \t") {
+		return fmt.Errorf("invalid max stale-if-error pattern %q", pattern)
+	}
+	if i := strings.IndexByte(pattern, '/'); i > 0 {
+		pattern = strings.ToLower(pattern[:i]) + pattern[i:]
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("invalid max stale-if-error pattern %q: %v", pattern, r)
+		}
+	}()
+	mux.Handle(pattern, staleMatcher(d))
+	return nil
+}
+
+func applyStaleRule(mux *http.ServeMux, host, reqPath string, rule *Rule) {
+	if mux == nil || host == "" || !strings.HasPrefix(reqPath, "/") {
+		return
+	}
+	p := path.Clean(reqPath)
+	if strings.HasSuffix(reqPath, "/") && p != "/" {
+		p += "/"
+	}
+	h, _ := mux.Handler(&http.Request{Method: http.MethodGet, Host: host, URL: &url.URL{Path: p}})
+	if d, ok := h.(staleMatcher); ok {
+		rule.hasMaxStale = true
+		rule.maxStaleIfError = time.Duration(d)
+	}
+}
 
 // newRuleMux builds the host/path dispatch mux for built-in immutable rules.
 func newRuleMux() *http.ServeMux {

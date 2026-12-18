@@ -59,6 +59,9 @@ func TestParseFlags(t *testing.T) {
 	if defaults.httpCfg.DefaultTTL != wantHTTP.DefaultTTL {
 		t.Errorf("defaultTTL = %v, want %v", defaults.httpCfg.DefaultTTL, wantHTTP.DefaultTTL)
 	}
+	if defaults.httpCfg.MaxStaleIfError != wantHTTP.MaxStaleIfError {
+		t.Errorf("maxStaleIfError = %v, want %v", defaults.httpCfg.MaxStaleIfError, wantHTTP.MaxStaleIfError)
+	}
 	if defaults.httpCfg.UpstreamScheme != wantHTTP.UpstreamScheme {
 		t.Errorf("upstreamScheme = %q, want %q", defaults.httpCfg.UpstreamScheme, wantHTTP.UpstreamScheme)
 	}
@@ -72,6 +75,7 @@ func TestParseFlags(t *testing.T) {
 		"--allowed-hosts=deb.debian.org,*.k8s.io",
 		"--plain-http-hosts=deb.debian.org",
 		"--default-ttl=30s",
+		"--max-stale-if-error=15m",
 		"--upstream-scheme=http",
 	}, wantHTTP, io.Discard)
 	if err != nil {
@@ -100,6 +104,9 @@ func TestParseFlags(t *testing.T) {
 	}
 	if custom.httpCfg.DefaultTTL != 30*time.Second {
 		t.Errorf("defaultTTL = %v, want 30s", custom.httpCfg.DefaultTTL)
+	}
+	if custom.httpCfg.MaxStaleIfError != 15*time.Minute {
+		t.Errorf("maxStaleIfError = %v, want 15m", custom.httpCfg.MaxStaleIfError)
 	}
 	if custom.httpCfg.UpstreamScheme != "http" {
 		t.Errorf("upstreamScheme = %q, want http", custom.httpCfg.UpstreamScheme)
@@ -142,6 +149,7 @@ func TestNewServerHandlerValidation(t *testing.T) {
 		{"negative max cache bytes", []string{"--cache-dir=" + dir, "--max-cache-bytes=-1"}},
 		{"negative max object bytes", []string{"--cache-dir=" + dir, "--max-object-bytes=-1"}},
 		{"negative default ttl", []string{"--cache-dir=" + dir, "--default-ttl=-1s"}},
+		{"negative max stale if error", []string{"--cache-dir=" + dir, "--max-stale-if-error=-1s"}},
 		{"unsupported remote cache scheme", []string{"--cache-dir=" + dir, "--remote-cache-url=s3://bucket/prefix"}},
 		{"invalid remote cache url", []string{"--cache-dir=" + dir, "--remote-cache-url=gs://"}},
 	}
